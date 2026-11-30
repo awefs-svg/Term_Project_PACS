@@ -3,8 +3,8 @@ import streamlit as st
 
 # 시연용 계정 이메일에 따른 역할(Role) 자동 매핑 (또는 Firestore users 컬렉션 연동)
 ROLE_MAP = {
-    "uploader@pacs.com": "등록 담당자",
-    "reviewer@pacs.com": "검토 담당자",
+    "uploader@test.com": "등록 담당자",
+    "reviewer@test.com": "검토 담당자",
 }
 
 def login_with_email(email: str, password: str) -> dict:

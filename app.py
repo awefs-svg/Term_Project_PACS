@@ -41,6 +41,35 @@ def show_metadata(metadata):
     st.caption(f"Pixel Spacing (mm):{metadata['pixel_spacing']}")
     st.caption(f"Slice Thickness (mm):{metadata['slice_thickness']}")
 
+# 영상처리 알고리즘 적용
+def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarray:
+    if algo == "CLAHE":
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        grid = int(params["tile_grid"])
+
+        clahe = cv2.createCLAHE(clipLimit=float(params["clip_limit"]),
+                                tileGridSize=(grid,grid),)
+        enhanced = clahe.apply(gray)
+        return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
+    if algo == "Gaussian":
+        k =int(params["ksize"])
+        if k % 2 == 0:
+            k += 1 
+        sigma = float(params["sigma"])
+        return cv2.GaussianBlur(bgr, (k, k), sigmaX=sigma)
+    if algo == "Canny":
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, threshold1=int(params["th1"]),
+                          threshold2=int(params["th2"]),)
+        return cv2.cvtColor(edges,cv2.COLOR_GRAY2BGR)
+    return bgr.copy()
+
+# 영상처리를 위한 BGR 영상 변환
+def to_bgr(image, channels):
+    if channels == "GRAY":
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    return image.copy()
+
 # 영구 저장 디렉토리 생성
 IMAGE_DIR = Path("data/images")
 IMAGE_DIR.mkdir(parents=True, exist_ok=True)
@@ -63,7 +92,7 @@ if st.session_state.user is None:
     st.caption("교육용 의료영상 관리 및 영상처리 시스템 (모의 케이스 전용)")
 
     with st.form("login_form"):
-        email = st.text_input("이메일", placeholder="uploader@pacs.com 또는 reviewer@pacs.com")
+        email = st.text_input("이메일", placeholder="uploader@test.com 또는 reviewer@test.com")
         password = st.text_input("비밀번호", type="password")
         submitted = st.form_submit_button("로그인")
 
@@ -205,7 +234,7 @@ with worklist:
     # 2) 신규 케이스 및 영상 등록 (등록 담당자 전용)
     with st.expander("➕ 신규 모의 케이스 등록 (등록 담당자 전용)", expanded=(user["role"] == "등록 담당자")):
         new_case_id = st.text_input("모의 케이스 ID", placeholder="예: CASE-2026-001")
-        new_exam_type = st.text_input("검사 구분", placeholder="예: Chest X-ray (모의)")
+        new_exam_type = st.text_input("검사 구분", placeholder="예: Brain CT (모의)")
         file = st.file_uploader("영상 업로드", type=["png", "jpg", "jpeg", "dcm"])
 
         if file is not None:
@@ -238,12 +267,98 @@ with worklist:
 
 # 하단 : 영상처리 및 검토
 st.divider()
-processing, review = st.columns(2)
+processing, review = st.columns([1.3, 1])
 
 with processing:
     st.subheader("영상처리 및 ROI 분석")
-    st.info("다음 단계: 알고리즘 3종(CLAHE, Gaussian, Canny) 및 ROI 히스토그램 구현 영역")
 
+    if st.session_state.current_image is None:
+        st.info("워크리스트에서 현재 영상을 불러오면 영상처리 및 ROI 분석을 사용할 수 있습니다.")
+    else:
+        # 기존 DICOM Reader와 영상처리 기능 연결
+        try:
+            image, channels, metadata = decode_image(st.session_state.current_image["raw"],
+                                                     st.session_state.current_image["filename"])
+            cur_bgr = to_bgr(image, channels)
+        except Exception as e:
+            cur_bgr = None
+            st.error(f"현재 영상 읽기 오류: {e}")
+        if cur_bgr is not None:
+            h,w = cur_bgr.shape[:2]
+
+            algo = st.selectbox("영상처리 알고리즘", ["CLAHE","Gaussian","Canny"])
+            params = {}
+            
+            # CLAHE 파라미터
+            if algo =="CLAHE":
+                p1, p2 = st.columns(2)
+                params["clip_limit"] = p1.slider("Clip Limit", 0.5, 8.0, 2.0, 0.1) 
+                params["title_grid"] = p2.slider("Tile Grid Size", 2, 16, 8, 2)
+
+            # Gaussian 파라미터
+            elif algo == "Gaussian":
+                p1, p2 = st.columns(2)
+                params["ksize"] = p1.slider("커널 크기(홀수)",1,21,5,2)
+                params["sigma"] = p2.slider("Sigma",0.1,10.0,1.0,0.1)
+
+            # Canny 파라미터
+            elif algo == "Canny":
+                p1, p2 = st.columns(2)
+                params["th1"] = p1.slider("임계값 1 (Low)",0,255,50,5)
+                params["th2"] = p2.slider("임계값 2 (High)",0,255,150,5) 
+            
+            # 영상처리 실행
+            processed_bgr = apply_image_algorithm(cur_bgr, algo, params)
+
+            # 원본과 처리 결과 비교
+            img_col1, img_col2 = st.columns(2)
+
+            with img_col1:
+                st.caption("원본 현재 영상")
+                st.image(cur_bgr, channels="BGR")
+
+            with img_col2:
+                st.caption(f"처리 결과 ({algo})")
+                st.image(processed_bgr, channels="BGR")
+
+            # ROI 분석
+            st.markdown("**ROI(관심 영역) 설정 및 히스토그램**")
+            roi_target = st.radio("ROI 분석 기준 영상",["처리 결과", "원본 현재 영상"], horizontal=True)
+            roi_base_bgr = (processed_bgr if roi_target == "처리 결과" else cur_bgr)
+
+            # ROI 좌표 설정
+            roi_c1, roi_c2, roi_c3, roi_c4 = st.columns(4)
+            rx = int(roi_c1.number_input("ROI X",min_value=0, max_value=w-1, value=w//4))
+            ry = int(roi_c2.number_input("ROI Y", min_value=0, max_value=h-1, value=h//4))
+            rw = int(roi_c3.number_input("ROI 너비", min_value=1, max_value=w-rx, value=min(max(1, w//2), w-rx)))
+            rh = int(roi_c4.number_input("ROI 높이", min_value=1, max_value=h-ry, value=min(max(1, h//2), h-ry)))
+
+            # ROI 영역 표시
+            roi_vis = roi_base_bgr.copy()
+            cv2.rectangle(roi_vis, (rx, ry), (rx + rw - 1, ry + rh -1), (0,255,255), 2)   
+
+            # ROI 영역 추출
+            roi_gray = cv2.cvtColor(roi_base_bgr[ry:ry+rh, rx:rx+rw], cv2.COLOR_BGR2GRAY)
+
+            # ROI 밝기 통계
+            m1, m2, m3, m4 = st.columns(4)
+
+            m1.metric("평균 밝기", f"{np.mean(roi_gray):.1f}")
+            m2.metric("표준 편차", f"{np.std(roi_gray):.1f}")
+            m3.metric("최솟값", f"{int(np.min(roi_gray))}")
+            m4.metric("최댓값", f"{int(np.max(roi_gray))}")
+
+            # ROI 영상 및 히스토그램 출력
+            roi_view_col, hist_col = st.columns([1, 1.4])
+            with roi_view_col:
+                st.caption(f"ROI 영역 표시 ({rw}x{rh})")
+                st.image(roi_vis, channels="BGR")
+            with hist_col:
+                st.caption("ROI 픽셀 밝기 히스토그램 (0~255, 32구간)")
+                counts, _ = np.histogram(roi_gray, bins=32, range=(0,256))
+                st.bar_chart(counts)
+            st.caption("현재 ROI 분석은 HU가 아닌 화면 표시용 픽셀 밝기를 기준으로 합니다.")
+            
 with review:
     st.subheader("검토 및 이력")
     if st.session_state.selected_case is None:
