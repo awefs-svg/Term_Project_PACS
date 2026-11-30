@@ -3,6 +3,7 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 import streamlit as st
 
+
 def get_db():
     """Firebase Admin SDK 초기화 및 Firestore 클라이언트 반환"""
     if not firebase_admin._apps:
@@ -11,39 +12,107 @@ def get_db():
         firebase_admin.initialize_app(cred)
     return firestore.client()
 
-def create_case(case_id: str, exam_type: str, image_path: str, user: dict):
+
+def create_case(
+    case_id: str,
+    exam_type: str,
+    image_path: str,
+    user: dict,
+    patient_id: str = "",
+    study_id: str = "",
+    registered_date: str = "",
+    storage_dir: str = "",
+):
     """신규 모의 케이스 등록 (등록 담당자 권한 필요)"""
     if user.get("role") != "등록 담당자":
         raise PermissionError("케이스 등록 권한이 없습니다. (등록 담당자 전용)")
 
-    db = get_db()
-    doc_ref = db.collection("cases").document(case_id)
-    if doc_ref.get().exists:
-        raise ValueError(f"이미 존재하는 케이스 ID입니다: {case_id}")
+    clean_case_id = case_id.strip()
+    clean_study_id = (study_id or clean_case_id).strip()
+    clean_patient_id = (patient_id or "PAT-UNKNOWN").strip()
+    clean_reg_date = (registered_date or datetime.now().strftime("%Y-%m-%d")).strip()
+    clean_storage_dir = (storage_dir or f"data/images/{clean_study_id}").strip()
 
+    db = get_db()
+    doc_ref = db.collection("cases").document(clean_case_id)
+    if doc_ref.get().exists:
+        raise ValueError(f"이미 존재하는 검사/케이스 ID입니다: {clean_case_id}")
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     doc_ref.set({
-        "case_id": case_id,
-        "exam_type": exam_type,
+        "case_id": clean_case_id,
+        "study_id": clean_study_id,
+        "patient_id": clean_patient_id,
+        "exam_type": exam_type.strip(),
+        "registered_date": clean_reg_date,
         "image_path": image_path,
+        "storage_dir": clean_storage_dir,
+        "processed_images": [],
         "status": "접수",  # 접수 -> 검토 중 -> 완료
         "uploader": user["email"],
         "reviewer": None,
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": now_str,
     })
 
-def get_cases(keyword: str = "", status_filter: str = "전체") -> list[dict]:
-    """케이스 목록 조회 및 검색/상태 필터링"""
+
+def record_processed_image(case_id: str, result_info: dict):
+    """검사 문서에 저장된 영상처리 결과 메타데이터를 누적 기록"""
+    db = get_db()
+    doc_ref = db.collection("cases").document(case_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        raise ValueError("존재하지 않는 케이스입니다.")
+
+    data = snap.to_dict() or {}
+    existing = list(data.get("processed_images") or [])
+    existing.append(result_info)
+    doc_ref.update({
+        "processed_images": existing,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    return existing
+
+
+def get_cases(
+    keyword: str = "",
+    status_filter: str = "전체",
+    patient_filter: str = "전체",
+) -> list[dict]:
+    """케이스 목록 조회 및 환자/검색/상태 필터링"""
     db = get_db()
     docs = db.collection("cases").order_by("created_at", direction=firestore.Query.DESCENDING).stream()
     results = []
+    kw = keyword.strip().lower()
+
     for doc in docs:
         item = doc.to_dict()
+        item.setdefault("case_id", doc.id)
+        item.setdefault("study_id", item.get("case_id", doc.id))
+        item.setdefault("patient_id", "PAT-UNKNOWN")
+        item.setdefault("registered_date", str(item.get("created_at", ""))[:10])
+        item.setdefault("storage_dir", f"data/images/{item['study_id']}")
+        item.setdefault("processed_images", [])
+
         if status_filter != "전체" and item.get("status") != status_filter:
             continue
-        if keyword and (keyword.lower() not in item.get("case_id", "").lower() and keyword.lower() not in item.get("exam_type", "").lower()):
+
+        if patient_filter != "전체" and item.get("patient_id") != patient_filter:
             continue
+
+        if kw:
+            haystack = " ".join([
+                str(item.get("patient_id", "")),
+                str(item.get("study_id", "")),
+                str(item.get("case_id", "")),
+                str(item.get("exam_type", "")),
+                str(item.get("registered_date", "")),
+            ]).lower()
+            if kw not in haystack:
+                continue
+
         results.append(item)
     return results
+
 
 def update_case_review(case_id: str, new_status: str, memo: str, user: dict):
     """검토 상태 변경 및 판독 메모 저장 (검토 담당자 권한 및 상태 전이 규칙 검증)"""
@@ -74,6 +143,7 @@ def update_case_review(case_id: str, new_status: str, memo: str, user: dict):
             "status_at_time": new_status,
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         })
+
 
 def get_case_reviews(case_id: str) -> list[dict]:
     """특정 케이스의 검토 메모 및 이력 조회"""
