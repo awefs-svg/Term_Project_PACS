@@ -48,9 +48,11 @@ def create_case(
         "image_path": image_path,
         "storage_dir": clean_storage_dir,
         "processed_images": [],
+        "processing_history": [],
         "status": "접수",  # 접수 -> 검토 중 -> 완료
         "uploader": user["email"],
         "reviewer": None,
+        "assigned_reviewer": None,
         "created_at": now_str,
     })
 
@@ -73,6 +75,36 @@ def record_processed_image(case_id: str, result_info: dict):
     return existing
 
 
+def record_processing_history(case_id: str, history_item: dict):
+    """검사 문서에 상세 영상처리 및 변경 이력(#17) 누적 기록"""
+    db = get_db()
+    doc_ref = db.collection("cases").document(case_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        raise ValueError("존재하지 않는 케이스입니다.")
+
+    data = snap.to_dict() or {}
+    history = list(data.get("processing_history") or [])
+    history.append(history_item)
+    doc_ref.update({
+        "processing_history": history,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    return history
+
+
+def get_processing_history(case_id: str) -> list[dict]:
+    """특정 검사의 영상처리 이력 조회 (최신순 정렬)"""
+    db = get_db()
+    doc_ref = db.collection("cases").document(case_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        return []
+    data = snap.to_dict() or {}
+    history = list(data.get("processing_history") or [])
+    return list(reversed(history))
+
+
 def get_cases(
     keyword: str = "",
     status_filter: str = "전체",
@@ -92,6 +124,8 @@ def get_cases(
         item.setdefault("registered_date", str(item.get("created_at", ""))[:10])
         item.setdefault("storage_dir", f"data/images/{item['study_id']}")
         item.setdefault("processed_images", [])
+        item.setdefault("processing_history", [])
+        item.setdefault("assigned_reviewer", None)
 
         if status_filter != "전체" and item.get("status") != status_filter:
             continue
@@ -106,12 +140,38 @@ def get_cases(
                 str(item.get("case_id", "")),
                 str(item.get("exam_type", "")),
                 str(item.get("registered_date", "")),
+                str(item.get("assigned_reviewer") or ""),
             ]).lower()
             if kw not in haystack:
                 continue
 
         results.append(item)
     return results
+
+
+def assign_case_reviewer(case_id: str, reviewer_email: str, user: dict):
+    """검토 담당자 배정 (등록 담당자 또는 검토 담당자 권한 확인)"""
+    if user.get("role") not in ("등록 담당자", "검토 담당자"):
+        raise PermissionError("검토 담당자 배정 권한이 없습니다.")
+
+    clean_reviewer = (reviewer_email or "").strip()
+    if not clean_reviewer:
+        raise ValueError("배정할 검토 담당자 이메일 또는 이름을 입력하세요.")
+
+    db = get_db()
+    doc_ref = db.collection("cases").document(case_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        raise ValueError("존재하지 않는 케이스입니다.")
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    doc_ref.update({
+        "assigned_reviewer": clean_reviewer,
+        "assigned_by": user.get("email", ""),
+        "assigned_at": now_str,
+        "updated_at": now_str,
+    })
+    return clean_reviewer
 
 
 def update_case_review(case_id: str, new_status: str, memo: str, user: dict):
