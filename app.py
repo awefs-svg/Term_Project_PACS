@@ -2,6 +2,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import streamlit as st
+from imaging.dicom_reader import read_dicom
 
 from backend.auth import login_with_email
 from backend.firestore_db import (
@@ -12,6 +13,33 @@ from backend.firestore_db import (
 )
 
 st.set_page_config(page_title="PACS", layout="wide")
+
+# 영상 파일 읽기
+def decode_image(raw,filename):
+    # DICOM 영상 처리
+    if filename.lower().endswith(".dcm"):
+        result = read_dicom(raw)
+        return result["display_image"], "GRAY", result["metadata"]
+    
+    # 일반 이미지 처리
+    image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+
+    if image is None:
+        raise ValueError("유효하지 않은 이미지 파일입니다.")
+
+    return image, "BGR", None
+
+# DICOM 메타데이터 출력
+def show_metadata(metadata):
+    if metadata is None:
+        return
+    st.markdown("**DICOM 영상 정보**")
+    st.caption(f"검사 유형:{metadata['modality']}")
+    st.caption(f"영상 크기:{metadata['rows']} x {metadata['columns']}")
+    st.caption(f"영상 번호:{metadata['instance_number']}")
+    st.caption(f"Window Center / Width:{metadata['window_center']} / {metadata['window_width']}")
+    st.caption(f"Pixel Spacing (mm):{metadata['pixel_spacing']}")
+    st.caption(f"Slice Thickness (mm):{metadata['slice_thickness']}")
 
 # 영구 저장 디렉토리 생성
 IMAGE_DIR = Path("data/images")
@@ -95,9 +123,20 @@ with viewer:
         if st.session_state.current_image is None:
             st.info("영상 없음")
         else:
-            image = cv2.imdecode(np.frombuffer(st.session_state.current_image, np.uint8), cv2.IMREAD_COLOR)
-            if image is not None:
-                st.image(image, channels="BGR")
+            try:
+                image, channels,metadata = decode_image(st.session_state.current_image["raw"],
+                                               st.session_state.current_image["filename"])
+                # 흑백 영상 출력
+                if channels == "GRAY":
+                    st.image(image)
+                # 컬러 영상 출력
+                else:
+                    st.image(image, channels="BGR")
+                # DICOM 메타데이터 출력
+                show_metadata(metadata)
+            except Exception as e:
+                st.error(f"영상 표시 오류: {e}") 
+
             if st.button("현재 영상 닫기"):
                 st.session_state.current_image = None
                 st.rerun()
@@ -107,9 +146,19 @@ with viewer:
         if st.session_state.previous_image is None:
             st.info("영상 없음")
         else:
-            image = cv2.imdecode(np.frombuffer(st.session_state.previous_image, np.uint8), cv2.IMREAD_COLOR)
-            if image is not None:
-                st.image(image, channels="BGR")
+            try:
+                image, channels, metadata = decode_image(st.session_state.previous_image["raw"],
+                                               st.session_state.previous_image["filename"])
+                # 흑백 영상 출력
+                if channels == "GRAY":
+                    st.image(image)
+                # 컬러 영상 출력
+                else:
+                    st.image(image, channels="BGR")
+                # DICOM 메타데이터 출력
+                show_metadata(metadata)
+            except Exception as e:
+                st.error(f"영상 표시 오류: {e}")   
             if st.button("과거 영상 닫기"):
                 st.session_state.previous_image = None
                 st.rerun()
@@ -124,7 +173,6 @@ with worklist:
         search = st.text_input("검사 검색", placeholder="모의 케이스 ID 또는 검사 구분")
     with s_col2:
         status_filter = st.selectbox("상태 필터", ["전체", "접수", "검토 중", "완료"])
-
     try:
         cases = get_cases(keyword=search, status_filter=status_filter)
     except Exception as e:
@@ -141,7 +189,7 @@ with worklist:
                 if c2.button("현재 영상 열기", key=f"cur_{case['case_id']}"):
                     img_path = Path(case["image_path"])
                     if img_path.exists():
-                        st.session_state.current_image = img_path.read_bytes()
+                        st.session_state.current_image = {"raw":img_path.read_bytes(), "filename" :img_path.name}
                         st.session_state.selected_case = case
                         st.rerun()
                     else:
@@ -149,7 +197,7 @@ with worklist:
                 if c3.button("과거 영상 열기", key=f"prev_{case['case_id']}"):
                     img_path = Path(case["image_path"])
                     if img_path.exists():
-                        st.session_state.previous_image = img_path.read_bytes()
+                        st.session_state.previous_image = {"raw":img_path.read_bytes(), "filename" :img_path.name}
                         st.rerun()
 
     st.divider()
@@ -158,15 +206,23 @@ with worklist:
     with st.expander("➕ 신규 모의 케이스 등록 (등록 담당자 전용)", expanded=(user["role"] == "등록 담당자")):
         new_case_id = st.text_input("모의 케이스 ID", placeholder="예: CASE-2026-001")
         new_exam_type = st.text_input("검사 구분", placeholder="예: Chest X-ray (모의)")
-        file = st.file_uploader("영상 업로드", type=["png", "jpg", "jpeg"])
+        file = st.file_uploader("영상 업로드", type=["png", "jpg", "jpeg", "dcm"])
 
         if file is not None:
             raw = file.getvalue()
-            image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR) if raw else None
-            if image is None:
-                st.error("유효하지 않은 이미지 파일입니다.")
-            else:
-                st.image(image, channels="BGR", width=160)
+            try:
+                image, channels, metadata = decode_image(raw, file.name)
+            except Exception as e:
+                image = None
+                st.error(f"영상 읽기 오류: {e}")
+            if image is not None:
+                # 흑백 영상 출력
+                if channels == "GRAY":
+                    st.image(image, width = 160)
+                # 컬러 영상 출력
+                else:
+                    st.image(image, channels="BGR", width = 160)
+
                 if st.button("케이스 및 영상 DB 저장"):
                     if not new_case_id.strip() or not new_exam_type.strip():
                         st.warning("케이스 ID와 검사 구분을 모두 입력하세요.")
