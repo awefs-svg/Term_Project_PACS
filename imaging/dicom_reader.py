@@ -3,19 +3,18 @@ import io
 import numpy as np
 from pydicom.pixels import apply_modality_lut
 from pydicom.multival import MultiValue
+from pydicom.errors import InvalidDicomError
+from pydicom.pixels import get_decoder
 
 def convert_metadata_value(value):
     if value is None:
         return None
     if isinstance(value, (MultiValue, list, tuple)):
         return [convert_metadata_value(v) for v in value]
-
     if isinstance(value, bool):
         return bool(value)
-
     if isinstance(value, int):
         return int(value)
-
     if isinstance(value, float):
         return float(value)
 
@@ -52,16 +51,50 @@ def extract_metadata(ds):
 
 # DICOM 처리 코드
 def read_dicom(raw):
-    ds = pydicom.dcmread(io.BytesIO(raw))
+    # 입력 데이터 확인
+    if not raw:
+        raise ValueError("DICOM 파일 데이터가 비어있습니다.")
 
-    # 원본 픽셀 추출
-    pixels = ds.pixel_array
+    # DICOM 파일 읽기
+    try:
+        ds=pydicom.dcmread(io.BytesIO(raw))
+    except InvalidDicomError as e:
+        raise ValueError("올바른 DICOM 파일이 아닙니다.") from e
+
+    # Transfer Syntax UID 확인
+    syntax = ds.file_meta.get("TransferSyntaxUID")
+    if syntax is None:
+        raise ValueError("Transfer Syntax UID가 존재하지 않습니다.")
+    
+    # 지원 가능한 디코더 확인
+    try:
+        decoder = get_decoder(syntax)
+    except NotImplementedError as e:
+        raise ValueError(f"지원하지 않는 DICOM 인코딩 형식입니다.:{syntax}") from e
+
+    # 디코딩 라이브러리 사용 가능 여부 확인
+    if not decoder.is_available:
+        raise ValueError(f"DICOM 디코딩에 필요한 라이브러리가 없습니다:{syntax}")
 
     # 단일 프레임 흑백 CT 영상 확인
-    if (ds.get("Modality")!="CT" or pixels.ndim !=2 or int(ds.get("NumberOfFrames",1)) != 1
+    if (ds.get("Modality")!="CT" or int(ds.get("NumberOfFrames", 1)) !=1 or ds.get("SamplesPerPixel") != 1
         or ds.get("PhotometricInterpretation") not in ("MONOCHROME1","MONOCHROME2")):
         raise ValueError("현재는 단일 프레임 흑백 DICOM만 지원")
 
+    # 픽셀 데이터 존재 여부 확인
+    if "PixelData" not in ds or not ds.PixelData:
+        raise ValueError("DICOM 픽셀 데이터가 존재하지 않습니다.")
+
+    # 원본 픽셀 추출 및 디코딩
+    try:
+        pixels = ds.pixel_array
+    except Exception as e:
+        raise ValueError(f"DICOM 픽셀 데이터를 처리할 수 없습니다: {e}") from e
+
+    # 픽셀 배열 차원 확인
+    if pixels.ndim != 2:
+        raise ValueError("2차원 흑백 CT 영상만 지원합니다.")
+    
     # HU 변환 정보 확인
     if "ModalityLUTSequence" not in ds:
         if "RescaleSlope" not in ds or "RescaleIntercept" not in ds:

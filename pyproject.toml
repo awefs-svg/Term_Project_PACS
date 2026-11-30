@@ -7,6 +7,9 @@ dependencies = [
     "numpy>=2,<3",
     "opencv-python-headless>=4.10,<5",
     "pydicom>=3.0.2",
+    "pylibjpeg>=2,<3",
+    "pylibjpeg-libjpeg>=2,<3",
+    "pylibjpeg-openjpeg>=2,<3",
     "requests>=2.34.2",
     "streamlit>=1.40,<2",
 ]
