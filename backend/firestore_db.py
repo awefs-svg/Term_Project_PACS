@@ -22,6 +22,7 @@ def create_case(
     study_id: str = "",
     registered_date: str = "",
     storage_dir: str = "",
+    series: list[dict] | None = None,
 ):
     """신규 모의 케이스 등록 (등록 담당자 권한 필요)"""
     if user.get("role") != "등록 담당자":
@@ -47,6 +48,7 @@ def create_case(
         "registered_date": clean_reg_date,
         "image_path": image_path,
         "storage_dir": clean_storage_dir,
+        "series":series or [],
         "processed_images": [],
         "processing_history": [],
         "status": "접수",  # 접수 -> 검토 중 -> 완료
@@ -123,6 +125,7 @@ def get_cases(
         item.setdefault("patient_id", "PAT-UNKNOWN")
         item.setdefault("registered_date", str(item.get("created_at", ""))[:10])
         item.setdefault("storage_dir", f"data/images/{item['study_id']}")
+        item.setdefault("series", [])
         item.setdefault("processed_images", [])
         item.setdefault("processing_history", [])
         item.setdefault("assigned_reviewer", None)

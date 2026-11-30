@@ -7,11 +7,14 @@ import cv2
 import numpy as np
 import streamlit as st
 from imaging.dicom_reader import read_dicom
+from tempfile import TemporaryDirectory
+from imaging.dicom_series import group_series, sorted_series
 
 from backend.auth import login_with_email
 from backend.firestore_db import (
     assign_case_reviewer,
     create_case,
+    get_db,
     get_case_reviews,
     get_cases,
     get_processing_history,
@@ -34,6 +37,39 @@ def get_study_storage_dir(study_id: str) -> Path:
     study_dir.mkdir(parents=True, exist_ok=True)
     return study_dir
 
+# 다중 DICOM 영상 분류 및 저장 
+def save_dicom_series(files, study_dir):
+    series_info = []
+    with TemporaryDirectory() as temp_dir:
+        paths = []
+
+        # 업로드한 영상을 임시 폴더에 저장
+        for i, file in enumerate(files):
+            path = Path(temp_dir) / f"{i:04d}.dcm"
+            path.write_bytes(file.getvalue())
+            paths.append(path)
+
+        # CT 시리즈 분류 및 정렬
+        grouped = group_series(paths)
+        ordered_series = [(uid, sorted_series(series_paths)) for uid, series_paths in grouped.items()]
+
+        # 동일한 검사에 속하는 영상인지 확인
+        study_uids = {str(ds.StudyInstanceUID) for _, pairs in ordered_series for _, ds in pairs}
+
+        if len(study_uids) != 1:
+            raise ValueError("서로 다른 검사의 영상이 포함되어 있습니다.")
+
+        # 시리즈별 영상 저장
+        for series_number, (uid, pairs) in enumerate(ordered_series, start=1):
+            series_dir = study_dir / "series" / str(series_number)
+            series_dir.mkdir(parents=True, exist_ok=True)
+            slice_paths = []
+            for slice_number, (path, ds) in enumerate(pairs, start =1):
+                save_path = series_dir / f"{slice_number:04d}.dcm"
+                save_path.write_bytes(path.read_bytes())
+                slice_paths.append(save_path.as_posix())
+            series_info.append({"series_uid": uid, "slice_count":len(slice_paths), "slice_paths":slice_paths,})
+        return series_info
 
 def save_processed_image(study_id: str, algo: str, bgr: np.ndarray) -> str:
     """영상처리 결과를 검사별 processed 폴더에 PNG로 저장하고 경로 반환"""
@@ -382,53 +418,59 @@ with worklist:
         with d_col2:
             new_reg_date = st.date_input("등록일", value=date.today())
 
-        file = st.file_uploader("영상 업로드", type=["png", "jpg", "jpeg", "dcm"])
+        files = st.file_uploader("영상 업로드", type=["png", "jpg", "jpeg", "dcm"], accept_multiple_files=True,)
 
-        if file is not None:
-            raw = file.getvalue()
-            try:
-                image, channels, metadata = decode_image(raw, file.name)
-            except Exception as e:
-                image = None
-                st.error(f"영상 읽기 오류: {e}")
+        if files:
+            # 업로드 파일 종류 확인
+            is_dicom = all(file.name.lower().endswith(".dcm") for file in files)
 
-            if image is not None:
-                if channels == "GRAY":
-                    st.image(image, width=160)
-                else:
-                    st.image(image, channels="BGR", width=160)
-
-                if st.button("환자/검사 및 영상 DB 저장"):
-                    clean_patient = new_patient_id.strip() or "PAT-UNKNOWN"
-                    clean_study = new_study_id.strip()
-                    clean_exam = new_exam_type.strip()
-                    reg_date_str = new_reg_date.strftime("%Y-%m-%d")
-
-                    if not clean_study or not clean_exam:
-                        st.warning("검사 ID와 검사 구분을 모두 입력하세요.")
+            if not is_dicom and len(files) != 1:
+                st.warning("일반 이미지는 한 장씩 등록하세요.")
+            else:
+                st.caption(f"선택한 영상: {len(files)}장")
+                # 대표 영상 미리보기
+                try:
+                    image, channels, metadata = decode_image(files[0].getvalue(), files[0].name)
+                    if channels == "GRAY":
+                        st.image(image, width=160)
                     else:
-                        try:
-                            study_dir = get_study_storage_dir(clean_study)
-                            safe_name = Path(file.name).name
-                            save_path = study_dir / safe_name
-                            save_path.write_bytes(raw)
+                        st.image(image, channels="BGR", width=160)
+                    if st.button("환자/검사 및 영상 DB 저장"):
+                        clean_patient = new_patient_id.strip() or "PAT-UNKNOWN"
+                        clean_study = new_study_id.strip()
+                        clean_exam = new_exam_type.strip()
+                        reg_date_str = new_reg_date.strftime("%Y-%m-%d")
+                    
+                        if not clean_study or not clean_exam:
+                            st.warning("검사 ID와 검사 구분을 모두 입력하세요.")
+                        
+                        if user["role"] != "등록 담당자":
+                            raise PermissionError("등록 권한이 없습니다.")
+                        if get_db().collection("cases").document(clean_study).get().exists:
+                            raise ValueError("이미 존재하는 검사 ID 입니다.")
+                        study_dir = get_study_storage_dir(clean_study)
+                        series_info = []
 
-                            create_case(
-                                case_id=clean_study,
-                                exam_type=clean_exam,
-                                image_path=save_path.as_posix(),
-                                user=user,
-                                patient_id=clean_patient,
-                                study_id=clean_study,
-                                registered_date=reg_date_str,
-                                storage_dir=study_dir.as_posix(),
-                            )
-                            st.success(
-                                f"환자({clean_patient}) · 검사({clean_study})가 `{study_dir.as_posix()}`에 저장되고 Firestore에 기록되었습니다."
-                            )
-                            st.rerun()
-                        except Exception as e:
-                            st.error(str(e))
+                        # DICOM 시리즈 저장
+                        if is_dicom:
+                            series_info = save_dicom_series(files, study_dir)
+                            image_path = series_info[0]["slice_paths"][0]
+
+                        # 일반 이미지 저장
+                        else:
+                            file = files[0]
+                            save_path = study_dir / Path(file.name).name
+                            save_path.write_bytes(file.getvalue())
+                            image_path = save_path.as_posix()
+                        # Firestore 검사 정보 저장
+                        create_case( case_id=clean_study, exam_type=clean_exam, image_path=image_path, user=user,
+                                    patient_id=clean_study, registered_date=reg_date_str,
+                                    storage_dir=study_dir.as_posix(), series=series_info)
+                        st.success("환자 및 검사 영상 등록 완료")
+                        st.rerun()
+
+                except Exception as e:
+                    st.error(str(e))
 
 # 하단 : 영상처리 및 검토
 st.divider()
