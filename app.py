@@ -293,7 +293,7 @@ with processing:
             if algo =="CLAHE":
                 p1, p2 = st.columns(2)
                 params["clip_limit"] = p1.slider("Clip Limit", 0.5, 8.0, 2.0, 0.1) 
-                params["title_grid"] = p2.slider("Tile Grid Size", 2, 16, 8, 2)
+                params["tile_grid"] = p2.slider("Tile Grid Size", 2, 16, 8, 2)
 
             # Gaussian 파라미터
             elif algo == "Gaussian":
