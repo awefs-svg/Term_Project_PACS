@@ -111,10 +111,18 @@ def get_cases(
     keyword: str = "",
     status_filter: str = "전체",
     patient_filter: str = "전체",
+    reviewer_email: str | None = None,
 ) -> list[dict]:
     """케이스 목록 조회 및 환자/검색/상태 필터링"""
     db = get_db()
-    docs = db.collection("cases").order_by("created_at", direction=firestore.Query.DESCENDING).stream()
+    query = db.collection("cases")
+
+    # 검토 담당자에게 배정된 검사만 조회
+    if reviewer_email is not None:
+        query = query.where(
+            filter=firestore.FieldFilter("assigned_reviewer","==",reviewer_email.strip()) )
+
+    docs = query.stream()
     results = []
  
     for doc in docs:
@@ -130,6 +138,8 @@ def get_cases(
         item.setdefault("assigned_reviewer", None)
 
         results.append(item)
+
+    results.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
     return filter_cases(results, keyword, status_filter, patient_filter)
 
 def filter_cases(
