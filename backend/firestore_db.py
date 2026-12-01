@@ -116,8 +116,7 @@ def get_cases(
     db = get_db()
     docs = db.collection("cases").order_by("created_at", direction=firestore.Query.DESCENDING).stream()
     results = []
-    kw = keyword.strip().lower()
-
+ 
     for doc in docs:
         item = doc.to_dict()
         item.setdefault("case_id", doc.id)
@@ -130,12 +129,22 @@ def get_cases(
         item.setdefault("processing_history", [])
         item.setdefault("assigned_reviewer", None)
 
+        results.append(item)
+    return filter_cases(results, keyword, status_filter, patient_filter)
+
+def filter_cases(
+    cases: list[dict],
+    keyword: str = "",
+    status_filter: str = "전체",
+    patient_filter: str = "전체",) -> list[dict]:
+    """조회된 케이스 목록에서 환자/검색/상태 필터링"""    
+    results = []
+    kw = keyword.strip().lower()    
+    for item in cases:
         if status_filter != "전체" and item.get("status") != status_filter:
             continue
-
         if patient_filter != "전체" and item.get("patient_id") != patient_filter:
-            continue
-
+            continue    
         if kw:
             haystack = " ".join([
                 str(item.get("patient_id", "")),

@@ -9,6 +9,7 @@ import streamlit as st
 from imaging.dicom_reader import read_dicom
 from tempfile import TemporaryDirectory
 from imaging.dicom_series import group_series, sorted_series
+from time import perf_counter
 
 from backend.auth import login_with_email
 from backend.firestore_db import (
@@ -17,6 +18,7 @@ from backend.firestore_db import (
     get_db,
     get_case_reviews,
     get_cases,
+    filter_cases,
     get_processing_history,
     record_processed_image,
     record_processing_history,
@@ -25,6 +27,8 @@ from backend.firestore_db import (
 
 st.set_page_config(page_title="PACS", layout="wide")
 
+# 전체 실행 시간 측정 시작
+app_start = perf_counter()
 
 def _safe_slug(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (value or "").strip())
@@ -105,11 +109,17 @@ def extract_slice_number(metadata: dict | None) -> str:
     return "N/A"
 
 
-# 영상 파일 읽기
+# 영상 파일 읽기 및 디코딩 결과 캐싱
+@st.cache_data(max_entries=64, show_spinner=False)
 def decode_image(raw, filename):
     # DICOM 영상 처리
     if filename.lower().endswith(".dcm"):
+        start = perf_counter()
+        
         result = read_dicom(raw)
+
+        print(f"[ 성능 측정 ] DICOM 디코딩 ({filename}): " f"{perf_counter()-start:.4f}초")
+
         return result["display_image"], "GRAY", result["metadata"]
 
     # 일반 이미지 처리
@@ -157,9 +167,21 @@ def select_ct_slice(image_data, viewer_key):
     else:
         index = 0
 
-    # 선택한 DICOM 영상 읽기
+    # 선택한 DICOM 영상 경로
     path = Path(slice_paths[index])
-    return {**image_data, "raw": path.read_bytes(), "filename": path.name,}
+    selected_path = path.as_posix()
+
+    # 동일한 영상이면 기존 데이터 재사용
+    if image_data.get("selected_path") == selected_path:
+        return image_data
+
+    # 새로운 영상 파일 읽기
+    start = perf_counter()
+    raw = path.read_bytes()
+
+    print(f"[ 성능 측정 ] DICOM 파일 읽기 ({path.name}): {perf_counter()-start:.4f}초")
+    
+    return {**image_data, "raw": raw, "filename": path.name, "selected_path":selected_path,}
 
 
 # 영상처리 알고리즘 적용
@@ -277,6 +299,9 @@ with toolbar2:
 
 st.divider()
 
+# 현재 영상 디코딩 결과 초기화
+current_decoded = None
+
 # 왼쪽과 오른쪽 화면 구분
 viewer, worklist = st.columns([1, 1])
 
@@ -293,10 +318,11 @@ with viewer:
             try:
                 st.session_state.current_image = select_ct_slice(
                     st.session_state.current_image, "current",)
-                image, channels, metadata = decode_image(
+                current_decoded = decode_image(
                     st.session_state.current_image["raw"],
                     st.session_state.current_image["filename"],
                 )
+                image, channels, metadata = current_decoded
                 if channels == "GRAY":
                     st.image(image)
                 else:
@@ -337,7 +363,9 @@ with worklist:
     st.subheader("환자 및 검사 워크리스트")
 
     try:
+        start = perf_counter()
         all_cases = get_cases(keyword="", status_filter="전체", patient_filter="전체")
+        print(f"[ 성능 측정 ] Firestore 전체 케이스 조회: " f"{perf_counter()-start:.4f}초")
     except Exception as e:
         st.error(f"Firestore 조회 오류: {e}")
         all_cases = []
@@ -360,11 +388,10 @@ with worklist:
     )
 
     try:
-        cases = get_cases(
-            keyword=search,
-            status_filter=status_filter,
-            patient_filter=selected_patient,
-        )
+        start = perf_counter()
+        cases = filter_cases( all_cases, keyword=search, 
+            status_filter=status_filter, patient_filter=selected_patient, )
+        print(f"[ 성능 측정 ] 로컬 케이스 필터링 : " f"{perf_counter()-start:.4f}초")
     except Exception as e:
         st.error(f"Firestore 필터 조회 오류: {e}")
         cases = []
@@ -521,7 +548,12 @@ with processing:
         try:
             cur_raw = st.session_state.current_image["raw"]
             cur_filename = st.session_state.current_image["filename"]
-            image, channels, metadata = decode_image(cur_raw, cur_filename)
+            # 현재 영상의 디코딩 결과 재사용
+            if current_decoded is None:
+                raise ValueError("현재 영상 디코딩 결과를 재사용합니다.")
+
+            image, channels, metadata = current_decoded
+
             cur_bgr = to_bgr(image, channels)
             dicom_uid = extract_dicom_uid(metadata, cur_raw, cur_filename)
             slice_no = extract_slice_number(metadata)
@@ -596,8 +628,10 @@ with processing:
                     5,
                 )
 
+            start = perf_counter()
             processed_bgr = apply_image_algorithm(cur_bgr, algo, params)
-
+            print(f"[ 성능 측정 ] 영상처리 ({algo}): {perf_counter()-start:.4f}초")
+            
             img_col1, img_col2 = st.columns(2)
             with img_col1:
                 st.caption("원본 현재 영상")
@@ -856,3 +890,6 @@ with review:
                     f"- `[{r.get('created_at', '-')}]` **{r.get('author', '-')}** "
                     f"(`{r.get('status_at_time', '-')}`): {r.get('memo', '')}"
                 )
+
+# 전체 실행 시간 출력
+print(f"[ 성능 측정 ] 전체 실행 : {perf_counter() - app_start:.4f}초")
