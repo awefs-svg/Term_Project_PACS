@@ -22,6 +22,7 @@ def create_case(
     study_id: str = "",
     registered_date: str = "",
     storage_dir: str = "",
+    series: list[dict] | None = None,
 ):
     """신규 모의 케이스 등록 (등록 담당자 권한 필요)"""
     if user.get("role") != "등록 담당자":
@@ -47,6 +48,7 @@ def create_case(
         "registered_date": clean_reg_date,
         "image_path": image_path,
         "storage_dir": clean_storage_dir,
+        "series":series or [],
         "processed_images": [],
         "processing_history": [],
         "status": "접수",  # 접수 -> 검토 중 -> 완료
@@ -114,8 +116,7 @@ def get_cases(
     db = get_db()
     docs = db.collection("cases").order_by("created_at", direction=firestore.Query.DESCENDING).stream()
     results = []
-    kw = keyword.strip().lower()
-
+ 
     for doc in docs:
         item = doc.to_dict()
         item.setdefault("case_id", doc.id)
@@ -123,16 +124,27 @@ def get_cases(
         item.setdefault("patient_id", "PAT-UNKNOWN")
         item.setdefault("registered_date", str(item.get("created_at", ""))[:10])
         item.setdefault("storage_dir", f"data/images/{item['study_id']}")
+        item.setdefault("series", [])
         item.setdefault("processed_images", [])
         item.setdefault("processing_history", [])
         item.setdefault("assigned_reviewer", None)
 
+        results.append(item)
+    return filter_cases(results, keyword, status_filter, patient_filter)
+
+def filter_cases(
+    cases: list[dict],
+    keyword: str = "",
+    status_filter: str = "전체",
+    patient_filter: str = "전체",) -> list[dict]:
+    """조회된 케이스 목록에서 환자/검색/상태 필터링"""    
+    results = []
+    kw = keyword.strip().lower()    
+    for item in cases:
         if status_filter != "전체" and item.get("status") != status_filter:
             continue
-
         if patient_filter != "전체" and item.get("patient_id") != patient_filter:
-            continue
-
+            continue    
         if kw:
             haystack = " ".join([
                 str(item.get("patient_id", "")),
