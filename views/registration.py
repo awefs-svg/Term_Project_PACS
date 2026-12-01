@@ -1,0 +1,202 @@
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import streamlit as st
+
+from imaging.dicom_series import group_series, sorted_series
+
+from backend.firestore_db import (
+    create_case,
+    get_db,
+    get_cases,
+    filter_cases,
+    assign_case_reviewer,
+)
+from views.common import (
+    get_study_storage_dir,
+    decode_image,
+    show_metadata,
+)
+
+# 다중 DICOM 영상 분류 및 저장 
+def save_dicom_series(files, study_dir):
+    series_info = []
+    with TemporaryDirectory() as temp_dir:
+        paths = []
+
+        # 업로드한 영상을 임시 폴더에 저장
+        for i, file in enumerate(files):
+            path = Path(temp_dir) / f"{i:04d}.dcm"
+            path.write_bytes(file.getvalue())
+            paths.append(path)
+
+        # CT 시리즈 분류 및 정렬
+        grouped = group_series(paths)
+        ordered_series = [(uid, sorted_series(series_paths)) for uid, series_paths in grouped.items()]
+
+        # 동일한 검사에 속하는 영상인지 확인
+        study_uids = {str(ds.StudyInstanceUID) for _, pairs in ordered_series for _, ds in pairs}
+
+        if len(study_uids) != 1:
+            raise ValueError("서로 다른 검사의 영상이 포함되어 있습니다.")
+
+        # 시리즈별 영상 저장
+        for series_number, (uid, pairs) in enumerate(ordered_series, start=1):
+            series_dir = study_dir / "series" / str(series_number)
+            series_dir.mkdir(parents=True, exist_ok=True)
+            slice_paths = []
+            for slice_number, (path, ds) in enumerate(pairs, start =1):
+                save_path = series_dir / f"{slice_number:04d}.dcm"
+                save_path.write_bytes(path.read_bytes())
+                slice_paths.append(save_path.as_posix())
+            series_info.append({"series_uid": uid, "slice_count":len(slice_paths), "slice_paths":slice_paths,})
+        return series_info
+
+# 등록 담당자 전용 화면
+def show_registration(user):
+    if user["role"] != "등록 담당자":
+        st.error("등록 권한이 없습니다.")
+        return
+    st.subheader("환자 및 검사 등록")
+    register_col, preview_col = st.columns([1, 1])
+
+    with register_col:
+        st.subheader("신규 검사 등록")
+        new_patient_id = st.text_input("모의 환자 ID", placeholder="예: PAT-001")
+        new_study_id = st.text_input("검사 ID", placeholder="예: STUDY-2026-001")
+        new_exam_type = st.text_input("검사 구분", placeholder="예: Brain CT (모의)")
+        new_reg_date = st.date_input("등록일", value=date.today())
+        files = st.file_uploader("영상 업로드", type=["png", "jpg", "jpeg", "dcm"], accept_multiple_files=True,)
+
+        submitted = st.button("검사 및 영상 등록", type="primary", width="stretch", disabled=not files,)
+
+    with preview_col:
+        st.subheader("업로드 영상 미리보기")
+        if not files:
+            st.info("등록할 영상을 업로드하세요.")
+        else:
+            # 업로드 파일 종류 확인
+            is_dicom = all(file.name.lower().endswith(".dcm") for file in files)
+            if not is_dicom and len(files) != 1:
+                st.warning("일반 이미지는 한 장씩 등록하세요.")
+            else:
+                st.caption(f"선택한 영상: {len(files)}장")
+                try:
+                    # 대표 영상 디코딩
+                    image, channels, metadata = decode_image(files[0].getvalue(), files[0].name)
+                    # 대표 영상 미리보기
+                    if channels == "GRAY":
+                        st.image(image, width=320)
+                    else:
+                        st.image(image, channels="BGR", width=320)
+                    # 영상 정보 표시
+                    show_metadata(metadata)
+                    st.caption(f"파일 형식: {Path(files[0].name).suffix.upper()}")
+                    st.caption("등록 상태: 등록 대기")
+                    st.success("대표 영상 확인 완료")
+
+                    if submitted:
+                        clean_patient = new_patient_id.strip() or "PAT-UNKNOWN"
+                        clean_study = new_study_id.strip()
+                        clean_exam = new_exam_type.strip()
+                        reg_date_str = new_reg_date.strftime("%Y-%m-%d")
+                    
+                        if not clean_study or not clean_exam:
+                            raise ValueError("검사 ID와 검사 구분을 모두 입력하세요.")
+                        
+                        if user["role"] != "등록 담당자":
+                            raise PermissionError("등록 권한이 없습니다.")
+                        if get_db().collection("cases").document(clean_study).get().exists:
+                            raise ValueError("이미 존재하는 검사 ID 입니다.")
+                        study_dir = get_study_storage_dir(clean_study)
+                        series_info = []
+
+                        # DICOM 시리즈 저장
+                        if is_dicom:
+                            series_info = save_dicom_series(files, study_dir)
+                            image_path = series_info[0]["slice_paths"][0]
+
+                        # 일반 이미지 저장
+                        else:
+                            file = files[0]
+                            save_path = study_dir / Path(file.name).name
+                            save_path.write_bytes(file.getvalue())
+                            image_path = save_path.as_posix()
+                        # Firestore 검사 정보 저장
+                        create_case( case_id=clean_study, exam_type=clean_exam, image_path=image_path, user=user,
+                                    patient_id=clean_patient, registered_date=reg_date_str,
+                                    storage_dir=study_dir.as_posix(), series=series_info)
+                        st.success("환자 및 검사 영상 등록 완료")
+                        st.rerun()
+                except Exception as e:
+                    st.error(str(e))
+
+    st.divider()
+    st.subheader("등록된 검사 목록")
+    try:
+        all_cases = get_cases(keyword="", status_filter="전체", patient_filter="전체")
+    except Exception as e:
+        st.error(f"Firestore 조회 오류: {e}")
+        return 
+
+    # 환자 선택 목록
+    patient_ids = sorted(
+        {c.get("patient_id", "PAT-UNKNOWN") for c in all_cases if c.get("patient_id")})
+    patient_options = ["전체"] + patient_ids
+    
+    # 검색 및 상태 필터
+    f_col1, f_col2, f_col3 = st.columns([1, 1, 2])
+    with f_col1:
+        selected_patient = st.selectbox("환자 선택 (환자별 검사 조회)", patient_options)
+    with f_col2:
+        status_filter = st.selectbox("상태 필터", ["전체", "접수", "검토 중", "완료"])
+    with f_col3:
+        search = st.text_input(
+            "환자 및 검사 검색",
+            placeholder="환자 ID / 검사 ID / 검사 정보",)
+
+    # 검색 조건 적용
+    cases = filter_cases( all_cases, keyword=search, 
+            status_filter=status_filter, patient_filter=selected_patient, )
+    st.caption(f"전체 검사{len(all_cases)}건 | 검색 결과{len(cases)}건")
+
+    # 검색 결과 출력
+    if not cases:
+        st.info("조건에 맞는 환자/검사 데이터가 없습니다.")
+        return
+    rows = []
+    for case in cases:
+        rows.append({
+        "환자 ID": case.get("patient_id", "PAT-UNKNOWN"),
+        "검사 ID": case.get("study_id", case["case_id"]),
+        "검사 구분": case.get("exam_type", "-"),
+        "등록일": case.get("registered_date", "-"),
+        "상태" :case.get("status") or "접수",
+        "검토 담당자": case.get("assigned_reviewer") or "미배정",
+        "영상 수" : sum(s.get("slice_count",0)for s in (case.get("series") or [])) or 1, })
+    
+    st.dataframe(rows, hide_index=True, width="stretch",)
+
+    # 검토 담당자 배정
+    st.markdown("**검토 담당자 배정**")
+    case_map ={case["case_id"]: case for case in cases}
+
+    a_col1, a_col2 = st.columns(2)
+
+    with a_col1:
+        selected_case_id = st.selectbox("검사 선택", list(case_map.keys()),)
+    
+    selected_case = case_map[selected_case_id]
+
+    with a_col2:
+        reviewer_input = st.text_input("검토 담당자", value=selected_case.get("assigned_reviewer") or "",
+                                       placeholder="예: reviewer@test.com", key=f"reg_assign_{selected_case_id}",)
+    if st.button("검토 담당자 배정"):
+        try:
+            saved_rev = assign_case_reviewer(selected_case_id,
+                                             reviewer_input, user,)
+            st.success(f"검토 담당자 배정 완료: {saved_rev}")
+            st.rerun()
+        except Exception as e:
+            st.error(str(e))
