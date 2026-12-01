@@ -9,7 +9,6 @@ import streamlit as st
 from imaging.dicom_reader import read_dicom
 from tempfile import TemporaryDirectory
 from imaging.dicom_series import group_series, sorted_series
-from time import perf_counter
 
 from backend.auth import login_with_email
 from backend.firestore_db import (
@@ -26,9 +25,6 @@ from backend.firestore_db import (
 )
 
 st.set_page_config(page_title="PACS", layout="wide")
-
-# 전체 실행 시간 측정 시작
-app_start = perf_counter()
 
 def _safe_slug(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (value or "").strip())
@@ -114,12 +110,7 @@ def extract_slice_number(metadata: dict | None) -> str:
 def decode_image(raw, filename):
     # DICOM 영상 처리
     if filename.lower().endswith(".dcm"):
-        start = perf_counter()
-        
         result = read_dicom(raw)
-
-        print(f"[ 성능 측정 ] DICOM 디코딩 ({filename}): " f"{perf_counter()-start:.4f}초")
-
         return result["display_image"], "GRAY", result["metadata"]
 
     # 일반 이미지 처리
@@ -176,13 +167,40 @@ def select_ct_slice(image_data, viewer_key):
         return image_data
 
     # 새로운 영상 파일 읽기
-    start = perf_counter()
     raw = path.read_bytes()
-
-    print(f"[ 성능 측정 ] DICOM 파일 읽기 ({path.name}): {perf_counter()-start:.4f}초")
-    
     return {**image_data, "raw": raw, "filename": path.name, "selected_path":selected_path,}
 
+# 영상 확대 및 축소
+def zoom_image(image,scale):
+    h, w = image.shape[:2]
+    # 원본 배율 
+    if scale == 1.0:
+        return image.copy()
+    # 확대 및 축소 크기 계산
+    new_w = max(1, int(w * scale))
+    new_h = max(1, int(h * scale))
+
+    # 배율에 따른 보간 방식 선택
+    interpolation = (cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
+    resized = cv2.resize(image, (new_w, new_h), interpolation=interpolation)
+
+    # 확대 영상의 중심 영역 추출
+    if scale > 1.0:
+        x = (new_w - w)//2
+        y = (new_h - h)//2
+        return resized[y:y+h, x:x+w].copy()
+
+    # 축소 영상의 배경 생성
+    canvas = np.zeros_like(image)
+    x = (w - new_w)//2
+    y = (h - new_h)//2
+
+    canvas[y:y+new_h, x:x+new_w] = resized
+    return canvas
+
+# 활성 뷰어 변경
+def select_viewer(viewer_key):
+    st.session_state.active_viewer = viewer_key
 
 # 영상처리 알고리즘 적용
 def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarray:
@@ -235,6 +253,16 @@ if "selected_case" not in st.session_state:
     st.session_state.selected_case = None
 if "replay_state" not in st.session_state:
     st.session_state.replay_state = None
+
+# 활성 뷰어 및 영상 조작 상태
+if "active_viewer" not in st.session_state:
+    st.session_state.active_viewer = "current"
+if "current_zoom" not in st.session_state:
+    st.session_state.current_zoom = 1.0
+if "previous_zoom" not in st.session_state:
+    st.session_state.previous_zoom = 1.0
+if "viewer_mode" not in st.session_state:
+    st.session_state.viewer_mode = "pan"
 
 # ==========================================
 # 0. 로그인 화면 (Firebase Authentication)
@@ -297,10 +325,57 @@ with toolbar2:
         st.session_state.replay_state = None
         st.rerun()
 
+# 공통 영상 조작 도구
+active = st.session_state.active_viewer
+zoom_key = f"{active}_zoom"
+has_image = st.session_state[f"{active}_image"] is not None
+
+tool1, tool2, tool3, tool4, tool5, tool6 = st.columns(6)
+
+with tool1:
+    if st.button("확대", icon=":material/zoom_in:",  
+                 use_container_width=True, disabled=not has_image):
+        st.session_state[zoom_key] = min(3.0, round(st.session_state[zoom_key] + 0.1, 2))
+
+with tool2:
+    if st.button("축소", icon=":material/zoom_out:",
+                 use_container_width=True, disabled=not has_image):
+        st.session_state[zoom_key] = max(0.5, round(st.session_state[zoom_key] - 0.1, 2))
+
+with tool3:
+    st.button("이동", icon=":material/pan_tool:", use_container_width=True, disabled=not has_image)
+
+with tool4:
+    st.button("W/L", icon=":material/brightness_6:", use_container_width=True, disabled=not has_image)
+
+with tool5:
+    st.button("ROI", icon=":material/crop_free:", use_container_width=True, disabled=True)
+
+with tool6:
+    st.button("초기화", icon=":material/restart_alt:", use_container_width=True, disabled=True)
+
 st.divider()
 
 # 현재 영상 디코딩 결과 초기화
 current_decoded = None
+
+# 활성 뷰어 테두리 스타일
+active = st.session_state.active_viewer
+st.markdown(
+    f"""
+    <style>
+    .st-key-current_viewer,.st-key-previous_viewer{{
+        border: 1px solid #808080;
+        border-radius: 8px;
+        padding :8px;
+    }}
+    .st-key-{active}_viewer{{
+        border: 2px solid #4A90E2;
+    }}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 # 왼쪽과 오른쪽 화면 구분
 viewer, worklist = st.columns([1, 1])
@@ -310,62 +385,78 @@ with viewer:
     st.subheader("영상 뷰어")
     current, previous = st.columns(2)
 
+    # 현재 영상 뷰어
     with current:
-        st.write("현재 영상")
-        if st.session_state.current_image is None:
-            st.info("영상 없음")
-        else:
-            try:
-                st.session_state.current_image = select_ct_slice(
-                    st.session_state.current_image, "current",)
-                current_decoded = decode_image(
-                    st.session_state.current_image["raw"],
-                    st.session_state.current_image["filename"],
-                )
-                image, channels, metadata = current_decoded
-                if channels == "GRAY":
-                    st.image(image)
-                else:
-                    st.image(image, channels="BGR")
-                show_metadata(metadata)
-            except Exception as e:
-                st.error(f"영상 표시 오류: {e}")
+        with st.container(key="current_viewer"):
+            st.button("현재 영상", key = "select_current_viewer", on_click=select_viewer, args=("current",),
+                      type="primary" if st.session_state.active_viewer == "current" else "secondary", use_container_width=True)
 
-            if st.button("현재 영상 닫기"):
-                st.session_state.current_image = None
-                st.rerun()
+            if st.session_state.current_image is None:
+                st.info("영상 없음")
+            else:
+                try:
+                    st.session_state.current_image = select_ct_slice(
+                        st.session_state.current_image, "current",)
+                    current_decoded = decode_image(
+                                        st.session_state.current_image["raw"],
+                                        st.session_state.current_image["filename"],)
 
+                    image, channels, metadata = current_decoded
+                
+                    # 현재 영상 확대 및 축소
+                    scale = st.session_state.current_zoom
+                    st.caption(f"확대 배율: {scale:.2f}x")
+                    displayed_image = zoom_image(image, scale)
+
+                    if channels == "GRAY":
+                        st.image(displayed_image)
+                    else:
+                        st.image(displayed_image, channels="BGR")
+                    show_metadata(metadata)
+                except Exception as e:
+                    st.error(f"영상 표시 오류: {e}")
+                if st.button("현재 영상 닫기"):
+                    st.session_state.current_image = None
+                    st.rerun()
+    # 과거 영상 뷰어
     with previous:
-        st.write("과거 영상")
-        if st.session_state.previous_image is None:
-            st.info("영상 없음")
-        else:
-            try:
-                st.session_state.previous_image = select_ct_slice(
+        with st.container(key="previous_viewer"):
+            st.button("과거 영상", key = "select_previous_viewer", on_click=select_viewer, args=("previous",),
+                      type="primary" if st.session_state.active_viewer == "previous" else "secondary", use_container_width=True)
+
+            if st.session_state.previous_image is None:
+                st.info("영상 없음")
+            else:
+                try:
+                    st.session_state.previous_image = select_ct_slice(
                     st.session_state.previous_image, "previous",)
-                image, channels, metadata = decode_image(
-                    st.session_state.previous_image["raw"],
-                    st.session_state.previous_image["filename"],
-                )
-                if channels == "GRAY":
-                    st.image(image)
-                else:
-                    st.image(image, channels="BGR")
-                show_metadata(metadata)
-            except Exception as e:
-                st.error(f"영상 표시 오류: {e}")
-            if st.button("과거 영상 닫기"):
-                st.session_state.previous_image = None
-                st.rerun()
+                    previous_decoded = decode_image(
+                        st.session_state.previous_image["raw"],
+                        st.session_state.previous_image["filename"],)
+                    image, channels, metadata = previous_decoded
+
+                    # 과거 영상 확대 및 축소
+                    scale = st.session_state.previous_zoom
+                    st.caption(f"확대 배율: {scale:.2f}x")
+                    displayed_image = zoom_image(image, scale)
+
+                    if channels == "GRAY":
+                        st.image(displayed_image)
+                    else:
+                        st.image(displayed_image, channels="BGR")
+                    show_metadata(metadata)
+                except Exception as e:
+                    st.error(f"영상 표시 오류: {e}")
+                if st.button("과거 영상 닫기"):
+                    st.session_state.previous_image = None
+                    st.rerun()
 
 # 오른쪽 : 환자 및 검사 워크리스트 (Firestore 연동)
 with worklist:
     st.subheader("환자 및 검사 워크리스트")
 
     try:
-        start = perf_counter()
         all_cases = get_cases(keyword="", status_filter="전체", patient_filter="전체")
-        print(f"[ 성능 측정 ] Firestore 전체 케이스 조회: " f"{perf_counter()-start:.4f}초")
     except Exception as e:
         st.error(f"Firestore 조회 오류: {e}")
         all_cases = []
@@ -388,10 +479,8 @@ with worklist:
     )
 
     try:
-        start = perf_counter()
         cases = filter_cases( all_cases, keyword=search, 
             status_filter=status_filter, patient_filter=selected_patient, )
-        print(f"[ 성능 측정 ] 로컬 케이스 필터링 : " f"{perf_counter()-start:.4f}초")
     except Exception as e:
         st.error(f"Firestore 필터 조회 오류: {e}")
         cases = []
@@ -627,10 +716,7 @@ with processing:
                     int(r_params.get("th2", 150)),
                     5,
                 )
-
-            start = perf_counter()
             processed_bgr = apply_image_algorithm(cur_bgr, algo, params)
-            print(f"[ 성능 측정 ] 영상처리 ({algo}): {perf_counter()-start:.4f}초")
             
             img_col1, img_col2 = st.columns(2)
             with img_col1:
@@ -890,6 +976,3 @@ with review:
                     f"- `[{r.get('created_at', '-')}]` **{r.get('author', '-')}** "
                     f"(`{r.get('status_at_time', '-')}`): {r.get('memo', '')}"
                 )
-
-# 전체 실행 시간 출력
-print(f"[ 성능 측정 ] 전체 실행 : {perf_counter() - app_start:.4f}초")
