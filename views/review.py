@@ -130,6 +130,18 @@ def to_bgr(image, channels):
         return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
     return image.copy()
 
+# 영상 및 판독 정보 초기화
+def reset_review_state():
+    st.session_state.current_image = None
+    st.session_state.previous_image = None
+    st.session_state.selected_case = None
+    st.session_state.replay_state = None
+
+    st.session_state.current_zoom = 1.0
+    st.session_state.previous_zoom = 1.0
+    st.session_state.active_viewer = "current"
+    st.session_state.viewer_mode = "none"
+
 # 검토 담당자 전용 화면
 def show_review(user):
     if user["role"] != "검토 담당자":
@@ -153,16 +165,7 @@ def show_review(user):
             st.caption("워크리스트에서 검사를 선택하거나 영상을 열어 비교하세요.")
     with toolbar2:
         if st.button("전체 영상 닫기"):
-            st.session_state.current_image = None
-            st.session_state.previous_image = None
-            st.session_state.selected_case = None
-            st.session_state.replay_state = None
-
-            # 영상 조작 상태 초기화
-            st.session_state.current_zoom = 1.0
-            st.session_state.previous_zoom = 1.0
-            st.session_state.active_viewer = "current"
-            st.session_state.viewer_mode = "none"
+            reset_review_state()
             st.rerun()
 
     # 공통 영상 조작 도구
@@ -325,7 +328,8 @@ def show_review(user):
         # 1) 환자 선택, 키워드 검색 및 상태 필터
         f_col1, f_col2 = st.columns([1.2, 1])
         with f_col1:
-            selected_patient = st.selectbox("환자 선택 (환자별 검사 조회)", patient_options)
+            selected_patient = st.selectbox("환자 선택 (환자별 검사 조회)", patient_options,
+            key="review_patient_filter",on_change=reset_review_state)
         with f_col2:
             status_filter = st.selectbox("상태 필터", ["전체", "접수", "검토 중", "완료"])
 
@@ -714,8 +718,12 @@ def show_review(user):
                 if st.button("검토 담당자 저장", key=f"btn_assign_{cid}"):
                     try:
                         saved_rev = assign_case_reviewer(cid, rev_input, user)
-                        st.session_state.selected_case["assigned_reviewer"] = saved_rev
-                        st.success(f"검토 담당자가 `{saved_rev}`로 배정되었습니다.")
+
+                        # 다른 검토 담당자에게 인계한 경우
+                        if saved_rev != user["email"]:
+                            reset_review_state()
+                        else:
+                            st.session_state.selected_case["assigned_reviewer"] = saved_rev
                         st.rerun()
                     except Exception as e:
                         st.error(str(e))
