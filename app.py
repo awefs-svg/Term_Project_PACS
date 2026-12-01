@@ -133,6 +133,34 @@ def show_metadata(metadata):
     st.caption(f"Pixel Spacing (mm):{metadata['pixel_spacing']}")
     st.caption(f"Slice Thickness (mm):{metadata['slice_thickness']}")
 
+# CT 시리즈 선택 및 슬라이스 탐색
+def select_ct_slice(image_data, viewer_key):
+    series = image_data.get("series") or []
+    # 일반 이미지 및 기존 단일 영상
+    if not series:
+        return image_data
+    # 검사별 위젯 구분
+    case_id = image_data["case_id"]
+    key = f"{viewer_key}_{case_id}"
+
+    # CT 시리즈 선택
+    series_index = st.selectbox("CT 시리즈 선택",range(len(series)),
+                                format_func=lambda i: (f"series{i+1}" f"({series[i]['slice_count']}장)"),
+                                key = f"{key}_series",)
+    slice_paths = series[series_index]["slice_paths"]
+    if not slice_paths:
+        raise ValueError("선택한 시리즈에 영상이 없습니다.")
+
+    # 슬라이스 선택
+    if len(slice_paths) > 1:
+        index = st.slider("슬라이스 선택", 1, len(slice_paths), 1, key=f"{key}_slice_{series_index}",) -1
+    else:
+        index = 0
+
+    # 선택한 DICOM 영상 읽기
+    path = Path(slice_paths[index])
+    return {**image_data, "raw": path.read_bytes(), "filename": path.name,}
+
 
 # 영상처리 알고리즘 적용
 def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarray:
@@ -263,6 +291,8 @@ with viewer:
             st.info("영상 없음")
         else:
             try:
+                st.session_state.current_image = select_ct_slice(
+                    st.session_state.current_image, "current",)
                 image, channels, metadata = decode_image(
                     st.session_state.current_image["raw"],
                     st.session_state.current_image["filename"],
@@ -285,6 +315,8 @@ with viewer:
             st.info("영상 없음")
         else:
             try:
+                st.session_state.previous_image = select_ct_slice(
+                    st.session_state.previous_image, "previous",)
                 image, channels, metadata = decode_image(
                     st.session_state.previous_image["raw"],
                     st.session_state.previous_image["filename"],
@@ -364,6 +396,8 @@ with worklist:
                         st.session_state.current_image = {
                             "raw": img_path.read_bytes(),
                             "filename": img_path.name,
+                            "case_id": cid,
+                            "series":case.get("series") or [],
                         }
                         st.session_state.selected_case = case
                         st.session_state.replay_state = None
@@ -376,6 +410,8 @@ with worklist:
                         st.session_state.previous_image = {
                             "raw": img_path.read_bytes(),
                             "filename": img_path.name,
+                            "case_id": cid,
+                            "series":case.get("series") or [],
                         }
                         st.rerun()
                     else:
@@ -442,7 +478,7 @@ with worklist:
                         reg_date_str = new_reg_date.strftime("%Y-%m-%d")
                     
                         if not clean_study or not clean_exam:
-                            st.warning("검사 ID와 검사 구분을 모두 입력하세요.")
+                            raise ValueError("검사 ID와 검사 구분을 모두 입력하세요.")
                         
                         if user["role"] != "등록 담당자":
                             raise PermissionError("등록 권한이 없습니다.")
@@ -464,7 +500,7 @@ with worklist:
                             image_path = save_path.as_posix()
                         # Firestore 검사 정보 저장
                         create_case( case_id=clean_study, exam_type=clean_exam, image_path=image_path, user=user,
-                                    patient_id=clean_study, registered_date=reg_date_str,
+                                    patient_id=clean_patient, registered_date=reg_date_str,
                                     storage_dir=study_dir.as_posix(), series=series_info)
                         st.success("환자 및 검사 영상 등록 완료")
                         st.rerun()
