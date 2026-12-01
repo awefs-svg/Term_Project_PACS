@@ -2,7 +2,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dicom_series import (
+from imaging.dicom_series import (
     dicom_paths,
     group_series,
     validate_series,

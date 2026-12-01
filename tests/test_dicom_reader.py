@@ -1,6 +1,6 @@
 from pathlib import Path
 import numpy as np
-from dicom_reader import read_dicom
+from imaging.dicom_reader import read_dicom
 import json
 import pydicom
 

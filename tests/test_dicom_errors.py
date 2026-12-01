@@ -1,4 +1,4 @@
-from dicom_reader import read_dicom
+from imaging.dicom_reader import read_dicom
 
 # 테스트 데이터
 test_cases = [("빈 파일", b"", "비어있습니다"),
