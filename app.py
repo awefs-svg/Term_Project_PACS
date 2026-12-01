@@ -9,6 +9,7 @@ import streamlit as st
 from imaging.dicom_reader import read_dicom
 from tempfile import TemporaryDirectory
 from imaging.dicom_series import group_series, sorted_series
+from imaging.interactive_viewer import show_interactive_viewer
 
 from backend.auth import login_with_email
 from backend.firestore_db import (
@@ -170,34 +171,6 @@ def select_ct_slice(image_data, viewer_key):
     raw = path.read_bytes()
     return {**image_data, "raw": raw, "filename": path.name, "selected_path":selected_path,}
 
-# 영상 확대 및 축소
-def zoom_image(image,scale):
-    h, w = image.shape[:2]
-    # 원본 배율 
-    if scale == 1.0:
-        return image.copy()
-    # 확대 및 축소 크기 계산
-    new_w = max(1, int(w * scale))
-    new_h = max(1, int(h * scale))
-
-    # 배율에 따른 보간 방식 선택
-    interpolation = (cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
-    resized = cv2.resize(image, (new_w, new_h), interpolation=interpolation)
-
-    # 확대 영상의 중심 영역 추출
-    if scale > 1.0:
-        x = (new_w - w)//2
-        y = (new_h - h)//2
-        return resized[y:y+h, x:x+w].copy()
-
-    # 축소 영상의 배경 생성
-    canvas = np.zeros_like(image)
-    x = (w - new_w)//2
-    y = (h - new_h)//2
-
-    canvas[y:y+new_h, x:x+new_w] = resized
-    return canvas
-
 # 활성 뷰어 변경
 def select_viewer(viewer_key):
     st.session_state.active_viewer = viewer_key
@@ -262,7 +235,7 @@ if "current_zoom" not in st.session_state:
 if "previous_zoom" not in st.session_state:
     st.session_state.previous_zoom = 1.0
 if "viewer_mode" not in st.session_state:
-    st.session_state.viewer_mode = "pan"
+    st.session_state.viewer_mode = "none"
 
 # ==========================================
 # 0. 로그인 화면 (Firebase Authentication)
@@ -301,6 +274,14 @@ with header_col2:
         st.session_state.user = None
         st.session_state.selected_case = None
         st.session_state.replay_state = None
+
+        # 영상 및 조작 상태 초기화
+        st.session_state.current_image = None
+        st.session_state.previous_image = None
+        st.session_state.current_zoom = 1.0
+        st.session_state.previous_zoom = 1.0
+        st.session_state.active_viewer = "current"
+        st.session_state.viewer_mode = "none"
         st.rerun()
 
 # 상단 : 영상 조회 도구
@@ -319,10 +300,17 @@ with toolbar1:
     else:
         st.caption("워크리스트에서 검사를 선택하거나 영상을 열어 비교하세요.")
 with toolbar2:
-    if st.button("영상 초기화"):
+    if st.button("전체 영상 닫기"):
         st.session_state.current_image = None
         st.session_state.previous_image = None
+        st.session_state.selected_case = None
         st.session_state.replay_state = None
+
+        # 영상 조작 상태 초기화
+        st.session_state.current_zoom = 1.0
+        st.session_state.previous_zoom = 1.0
+        st.session_state.active_viewer = "current"
+        st.session_state.viewer_mode = "none"
         st.rerun()
 
 # 공통 영상 조작 도구
@@ -343,16 +331,27 @@ with tool2:
         st.session_state[zoom_key] = max(0.5, round(st.session_state[zoom_key] - 0.1, 2))
 
 with tool3:
-    st.button("이동", icon=":material/pan_tool:", use_container_width=True, disabled=not has_image)
+    if st.button("이동", icon=":material/pan_tool:", 
+              use_container_width=True, disabled=not has_image,
+              type="primary" if st.session_state.viewer_mode == "pan" else "secondary",):
+        if st.session_state.viewer_mode == "pan":
+            st.session_state.viewer_mode = "none"
+        else:
+            st.session_state.viewer_mode = "pan"
+        st.rerun()
 
 with tool4:
-    st.button("W/L", icon=":material/brightness_6:", use_container_width=True, disabled=not has_image)
+    st.button("W/L", icon=":material/brightness_6:", use_container_width=True, disabled=True)
 
 with tool5:
     st.button("ROI", icon=":material/crop_free:", use_container_width=True, disabled=True)
 
 with tool6:
-    st.button("초기화", icon=":material/restart_alt:", use_container_width=True, disabled=True)
+    if st.button("초기화", icon=":material/restart_alt:", 
+                 use_container_width=True, disabled= not has_image,):
+        st.session_state[zoom_key] = 1.0
+        st.session_state.viewer_mode = "none"
+        st.rerun()
 
 st.divider()
 
@@ -403,20 +402,25 @@ with viewer:
 
                     image, channels, metadata = current_decoded
                 
-                    # 현재 영상 확대 및 축소
+                    # 현재 영상 확대 및 축소 및 이동
                     scale = st.session_state.current_zoom
                     st.caption(f"확대 배율: {scale:.2f}x")
-                    displayed_image = zoom_image(image, scale)
+                    
+                    show_interactive_viewer(image=image, scale=scale,
+                                            pan_enabled=(st.session_state.viewer_mode == "pan"
+                                            and st.session_state.active_viewer =="current"),)
 
-                    if channels == "GRAY":
-                        st.image(displayed_image)
-                    else:
-                        st.image(displayed_image, channels="BGR")
                     show_metadata(metadata)
                 except Exception as e:
                     st.error(f"영상 표시 오류: {e}")
                 if st.button("현재 영상 닫기"):
                     st.session_state.current_image = None
+                    st.session_state.current_zoom = 1.0
+                    st.session_state.selected_case = None
+                    st.session_state.replay_state = None
+
+                    if st.session_state.active_viewer == "current":
+                        st.session_state.viewer_mode = "none"
                     st.rerun()
     # 과거 영상 뷰어
     with previous:
@@ -438,17 +442,18 @@ with viewer:
                     # 과거 영상 확대 및 축소
                     scale = st.session_state.previous_zoom
                     st.caption(f"확대 배율: {scale:.2f}x")
-                    displayed_image = zoom_image(image, scale)
-
-                    if channels == "GRAY":
-                        st.image(displayed_image)
-                    else:
-                        st.image(displayed_image, channels="BGR")
+                    show_interactive_viewer(image=image, scale=scale,
+                                            pan_enabled=(st.session_state.viewer_mode == "pan"
+                                            and st.session_state.active_viewer =="previous"),)
                     show_metadata(metadata)
                 except Exception as e:
                     st.error(f"영상 표시 오류: {e}")
                 if st.button("과거 영상 닫기"):
                     st.session_state.previous_image = None
+                    st.session_state.previous_zoom = 1.0
+
+                    if st.session_state.active_viewer == "previous":
+                        st.session_state.viewer_mode = "none" 
                     st.rerun()
 
 # 오른쪽 : 환자 및 검사 워크리스트 (Firestore 연동)
@@ -517,6 +522,7 @@ with worklist:
                         }
                         st.session_state.selected_case = case
                         st.session_state.replay_state = None
+                        st.session_state.current_zoom = 1.0
                         st.rerun()
                     else:
                         st.error("원본 이미지 파일을 찾을 수 없습니다.")
@@ -529,6 +535,7 @@ with worklist:
                             "case_id": cid,
                             "series":case.get("series") or [],
                         }
+                        st.session_state.previous_zoom = 1.0
                         st.rerun()
                     else:
                         st.error("원본 이미지 파일을 찾을 수 없습니다.")
@@ -549,6 +556,7 @@ with worklist:
                                     "filename": p_path.name,
                                 }
                                 st.session_state.selected_case = case
+                                st.session_state.current_zoom = 1.0
                                 st.rerun()
 
     st.divider()
@@ -639,7 +647,7 @@ with processing:
             cur_filename = st.session_state.current_image["filename"]
             # 현재 영상의 디코딩 결과 재사용
             if current_decoded is None:
-                raise ValueError("현재 영상 디코딩 결과를 재사용합니다.")
+                raise ValueError("현재 영상 디코딩 결과가 없습니다.")
 
             image, channels, metadata = current_decoded
 
@@ -879,6 +887,7 @@ with processing:
                                     "raw": out_file.read_bytes(),
                                     "filename": out_file.name,
                                 }
+                                st.session_state.current_zoom = 1.0
                                 st.rerun()
                             if b_col2.button(
                                 "설정 재현", key=f"hist_replay_{sel_cid}_{r_id}_{h_idx}"
