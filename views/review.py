@@ -705,6 +705,7 @@ def show_review(user):
                                         "roi_target": h_item.get("roi_target", "처리 결과"),
                                         "roi": h_roi,
                                     }
+                                    st.session_state.replay_nonce = st.session_state.get("replay_nonce", 0) + 1
                                     st.rerun()
 
     # 오른쪽 하단 : 검토 및 판독 관리
