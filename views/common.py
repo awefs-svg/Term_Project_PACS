@@ -9,6 +9,7 @@ from imaging.dicom_reader import read_dicom
 # 영구 저장 디렉터리
 IMAGE_DIR = Path("data/images")
 
+
 def _safe_slug(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (value or "").strip())
     return cleaned or "UNKNOWN"
@@ -16,9 +17,13 @@ def _safe_slug(value: str) -> str:
 
 def get_study_storage_dir(study_id: str) -> Path:
     """검사별 저장 디렉토리(data/images/<study_id>/) 반환 및 생성"""
-    study_dir = IMAGE_DIR / _safe_slug(study_id)
+    clean_id = (study_id or "").strip()
+    if not clean_id or not re.fullmatch(r"[A-Za-z0-9_-]+", clean_id):
+        raise ValueError("검사 ID는 영문, 숫자, 하이픈(-), 언더바(_)만 사용할 수 있습니다.")
+    study_dir = IMAGE_DIR / clean_id
     study_dir.mkdir(parents=True, exist_ok=True)
     return study_dir
+
 
 # 영상 파일 읽기 및 디코딩 결과 캐싱
 @st.cache_data(max_entries=64, show_spinner=False)
