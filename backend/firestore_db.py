@@ -1,4 +1,5 @@
 from datetime import datetime
+import re
 import firebase_admin
 from firebase_admin import credentials, firestore
 import streamlit as st
@@ -28,11 +29,23 @@ def create_case(
     if user.get("role") != "등록 담당자":
         raise PermissionError("케이스 등록 권한이 없습니다. (등록 담당자 전용)")
 
-    clean_case_id = case_id.strip()
+    clean_case_id = (case_id or "").strip()
     clean_study_id = (study_id or clean_case_id).strip()
-    clean_patient_id = (patient_id or "PAT-UNKNOWN").strip()
+    clean_patient_id = (patient_id or "").strip()
+    clean_exam_type = (exam_type or "").strip()
     clean_reg_date = (registered_date or datetime.now().strftime("%Y-%m-%d")).strip()
     clean_storage_dir = (storage_dir or f"data/images/{clean_study_id}").strip()
+
+    if not clean_patient_id or not clean_case_id or not clean_exam_type:
+        raise ValueError("환자 ID, 검사 ID, 검사 구분을 모두 입력하세요.")
+
+    id_pattern = r"^[A-Za-z0-9_-]+$"
+    if not re.match(id_pattern, clean_patient_id):
+        raise ValueError("환자 ID는 영문, 숫자, 하이픈(-), 언더바(_)만 사용할 수 있습니다.")
+    if not re.match(id_pattern, clean_case_id):
+        raise ValueError("검사 ID는 영문, 숫자, 하이픈(-), 언더바(_)만 사용할 수 있습니다.")
+    if not re.match(id_pattern, clean_study_id):
+        raise ValueError("검사 ID는 영문, 숫자, 하이픈(-), 언더바(_)만 사용할 수 있습니다.")
 
     db = get_db()
     doc_ref = db.collection("cases").document(clean_case_id)
@@ -44,11 +57,11 @@ def create_case(
         "case_id": clean_case_id,
         "study_id": clean_study_id,
         "patient_id": clean_patient_id,
-        "exam_type": exam_type.strip(),
+        "exam_type": clean_exam_type,
         "registered_date": clean_reg_date,
         "image_path": image_path,
         "storage_dir": clean_storage_dir,
-        "series":series or [],
+        "series": series or [],
         "processed_images": [],
         "processing_history": [],
         "status": "접수",  # 접수 -> 검토 중 -> 완료
@@ -120,11 +133,12 @@ def get_cases(
     # 검토 담당자에게 배정된 검사만 조회
     if reviewer_email is not None:
         query = query.where(
-            filter=firestore.FieldFilter("assigned_reviewer","==",reviewer_email.strip()) )
+            filter=firestore.FieldFilter("assigned_reviewer", "==", reviewer_email.strip())
+        )
 
     docs = query.stream()
     results = []
- 
+
     for doc in docs:
         item = doc.to_dict()
         item.setdefault("case_id", doc.id)
@@ -142,19 +156,21 @@ def get_cases(
     results.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
     return filter_cases(results, keyword, status_filter, patient_filter)
 
+
 def filter_cases(
     cases: list[dict],
     keyword: str = "",
     status_filter: str = "전체",
-    patient_filter: str = "전체",) -> list[dict]:
-    """조회된 케이스 목록에서 환자/검색/상태 필터링"""    
+    patient_filter: str = "전체",
+) -> list[dict]:
+    """조회된 케이스 목록에서 환자/검색/상태 필터링"""
     results = []
-    kw = keyword.strip().lower()    
+    kw = keyword.strip().lower()
     for item in cases:
         if status_filter != "전체" and item.get("status") != status_filter:
             continue
         if patient_filter != "전체" and item.get("patient_id") != patient_filter:
-            continue    
+            continue
         if kw:
             haystack = " ".join([
                 str(item.get("patient_id", "")),
