@@ -19,11 +19,13 @@ from backend.firestore_db import (
     update_case_review,
 )
 
-from views.common import(
+from views.common import (
     _safe_slug,
     get_study_storage_dir,
     decode_image,
-    show_metadata,)
+    show_metadata,
+)
+
 
 def save_processed_image(study_id: str, algo: str, bgr: np.ndarray) -> str:
     """영상처리 결과를 검사별 processed 폴더에 PNG로 저장하고 경로 반환"""
@@ -37,6 +39,7 @@ def save_processed_image(study_id: str, algo: str, bgr: np.ndarray) -> str:
     out_path.write_bytes(buf.tobytes())
     return out_path.as_posix()
 
+
 def extract_dicom_uid(metadata: dict | None, raw_bytes: bytes, filename: str) -> str:
     """DICOM 메타데이터에서 UID를 추출하거나 파일 기반 fallback UID 생성"""
     if isinstance(metadata, dict):
@@ -48,6 +51,7 @@ def extract_dicom_uid(metadata: dict | None, raw_bytes: bytes, filename: str) ->
     prefix = "DCM" if filename.lower().endswith(".dcm") else "IMG"
     return f"{prefix}-{digest}"
 
+
 def extract_slice_number(metadata: dict | None) -> str:
     """DICOM instance_number 등 슬라이스 정보 반환"""
     if isinstance(metadata, dict):
@@ -55,6 +59,7 @@ def extract_slice_number(metadata: dict | None) -> str:
         if inst is not None and str(inst).strip() != "":
             return str(inst)
     return "N/A"
+
 
 # CT 시리즈 선택 및 슬라이스 탐색
 def select_ct_slice(image_data, viewer_key):
@@ -67,16 +72,28 @@ def select_ct_slice(image_data, viewer_key):
     key = f"{viewer_key}_{case_id}"
 
     # CT 시리즈 선택
-    series_index = st.selectbox("CT 시리즈 선택",range(len(series)),
-                                format_func=lambda i: (f"series{i+1}" f"({series[i]['slice_count']}장)"),
-                                key = f"{key}_series",)
+    series_index = st.selectbox(
+        "CT 시리즈 선택",
+        range(len(series)),
+        format_func=lambda i: (f"series{i+1}" f"({series[i]['slice_count']}장)"),
+        key=f"{key}_series",
+    )
     slice_paths = series[series_index]["slice_paths"]
     if not slice_paths:
         raise ValueError("선택한 시리즈에 영상이 없습니다.")
 
     # 슬라이스 선택
     if len(slice_paths) > 1:
-        index = st.slider("슬라이스 선택", 1, len(slice_paths), 1, key=f"{key}_slice_{series_index}",) -1
+        index = (
+            st.slider(
+                "슬라이스 선택",
+                1,
+                len(slice_paths),
+                1,
+                key=f"{key}_slice_{series_index}",
+            )
+            - 1
+        )
     else:
         index = 0
 
@@ -90,11 +107,18 @@ def select_ct_slice(image_data, viewer_key):
 
     # 새로운 영상 파일 읽기
     raw = path.read_bytes()
-    return {**image_data, "raw": raw, "filename": path.name, "selected_path":selected_path,}
+    return {
+        **image_data,
+        "raw": raw,
+        "filename": path.name,
+        "selected_path": selected_path,
+    }
+
 
 # 활성 뷰어 변경
 def select_viewer(viewer_key):
     st.session_state.active_viewer = viewer_key
+
 
 # 영상처리 알고리즘 적용
 def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarray:
@@ -124,11 +148,13 @@ def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarra
         return cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
     return bgr.copy()
 
+
 # 영상처리를 위한 BGR 영상 변환
 def to_bgr(image, channels):
     if channels == "GRAY":
         return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
     return image.copy()
+
 
 # 영상 및 판독 정보 초기화
 def reset_review_state():
@@ -141,6 +167,7 @@ def reset_review_state():
     st.session_state.previous_zoom = 1.0
     st.session_state.active_viewer = "current"
     st.session_state.viewer_mode = "none"
+
 
 # 검토 담당자 전용 화면
 def show_review(user):
@@ -160,7 +187,8 @@ def show_review(user):
             st_dir = c.get("storage_dir", f"data/images/{st_id}")
             st.caption(
                 f"선택된 검사: **{pat_id}** / **{st_id}** ({c['exam_type']}) | "
-                f"상태: **{c['status']}** | 저장 경로: `{st_dir}`")
+                f"상태: **{c['status']}** | 저장 경로: `{st_dir}`"
+            )
         else:
             st.caption("워크리스트에서 검사를 선택하거나 영상을 열어 비교하세요.")
     with toolbar2:
@@ -175,19 +203,31 @@ def show_review(user):
 
     tool1, tool2, tool3, tool4, tool5, tool6 = st.columns(6)
     with tool1:
-        if st.button("확대", icon=":material/zoom_in:",  
-                     width="stretch", disabled=not has_image):
+        if st.button(
+            "확대",
+            icon=":material/zoom_in:",
+            width="stretch",
+            disabled=not has_image,
+        ):
             st.session_state[zoom_key] = min(3.0, round(st.session_state[zoom_key] + 0.1, 2))
 
     with tool2:
-        if st.button("축소", icon=":material/zoom_out:",
-                    width="stretch", disabled=not has_image):
+        if st.button(
+            "축소",
+            icon=":material/zoom_out:",
+            width="stretch",
+            disabled=not has_image,
+        ):
             st.session_state[zoom_key] = max(0.5, round(st.session_state[zoom_key] - 0.1, 2))
 
     with tool3:
-        if st.button("이동", icon=":material/pan_tool:", 
-                  width="stretch", disabled=not has_image,
-                  type="primary" if st.session_state.viewer_mode == "pan" else "secondary",):
+        if st.button(
+            "이동",
+            icon=":material/pan_tool:",
+            width="stretch",
+            disabled=not has_image,
+            type="primary" if st.session_state.viewer_mode == "pan" else "secondary",
+        ):
             if st.session_state.viewer_mode == "pan":
                 st.session_state.viewer_mode = "none"
             else:
@@ -198,11 +238,15 @@ def show_review(user):
         st.button("W/L", icon=":material/brightness_6:", width="stretch", disabled=True)
 
     with tool5:
-        st.button("ROI", icon=":material/crop_free:",width="stretch", disabled=True)
+        st.button("ROI", icon=":material/crop_free:", width="stretch", disabled=True)
 
     with tool6:
-        if st.button("초기화", icon=":material/restart_alt:", 
-                  width="stretch", disabled= not has_image,):
+        if st.button(
+            "초기화",
+            icon=":material/restart_alt:",
+            width="stretch",
+            disabled=not has_image,
+        ):
             st.session_state[zoom_key] = 1.0
             st.session_state.viewer_mode = "none"
             st.rerun()
@@ -241,28 +285,42 @@ def show_review(user):
         # 현재 영상 뷰어
         with current:
             with st.container(key="current_viewer"):
-                st.button("현재 영상", key = "select_current_viewer", on_click=select_viewer, args=("current",),
-                        type="primary" if st.session_state.active_viewer == "current" else "secondary", width="stretch")
+                st.button(
+                    "현재 영상",
+                    key="select_current_viewer",
+                    on_click=select_viewer,
+                    args=("current",),
+                    type="primary" if st.session_state.active_viewer == "current" else "secondary",
+                    width="stretch",
+                )
 
                 if st.session_state.current_image is None:
                     st.info("영상 없음")
                 else:
                     try:
                         st.session_state.current_image = select_ct_slice(
-                            st.session_state.current_image, "current",)
+                            st.session_state.current_image,
+                            "current",
+                        )
                         current_decoded = decode_image(
-                                            st.session_state.current_image["raw"],
-                                            st.session_state.current_image["filename"],)
+                            st.session_state.current_image["raw"],
+                            st.session_state.current_image["filename"],
+                        )
 
                         image, channels, metadata = current_decoded
-                    
+
                         # 현재 영상 확대 및 축소 및 이동
                         scale = st.session_state.current_zoom
                         st.caption(f"확대 배율: {scale:.2f}x")
-                        
-                        show_interactive_viewer(image=image, scale=scale,
-                                                pan_enabled=(st.session_state.viewer_mode == "pan"
-                                                and st.session_state.active_viewer =="current"),)
+
+                        show_interactive_viewer(
+                            image=image,
+                            scale=scale,
+                            pan_enabled=(
+                                st.session_state.viewer_mode == "pan"
+                                and st.session_state.active_viewer == "current"
+                            ),
+                        )
 
                         show_metadata(metadata)
                     except Exception as e:
@@ -279,26 +337,40 @@ def show_review(user):
         # 과거 영상 뷰어
         with previous:
             with st.container(key="previous_viewer"):
-                st.button("과거 영상", key = "select_previous_viewer", on_click=select_viewer, args=("previous",),
-                        type="primary" if st.session_state.active_viewer == "previous" else "secondary", width="stretch")
+                st.button(
+                    "과거 영상",
+                    key="select_previous_viewer",
+                    on_click=select_viewer,
+                    args=("previous",),
+                    type="primary" if st.session_state.active_viewer == "previous" else "secondary",
+                    width="stretch",
+                )
 
                 if st.session_state.previous_image is None:
                     st.info("영상 없음")
                 else:
                     try:
                         st.session_state.previous_image = select_ct_slice(
-                        st.session_state.previous_image, "previous",)
+                            st.session_state.previous_image,
+                            "previous",
+                        )
                         previous_decoded = decode_image(
                             st.session_state.previous_image["raw"],
-                            st.session_state.previous_image["filename"],)
+                            st.session_state.previous_image["filename"],
+                        )
                         image, channels, metadata = previous_decoded
 
                         # 과거 영상 확대 및 축소
                         scale = st.session_state.previous_zoom
                         st.caption(f"확대 배율: {scale:.2f}x")
-                        show_interactive_viewer(image=image, scale=scale,
-                                                pan_enabled=(st.session_state.viewer_mode == "pan"
-                                                and st.session_state.active_viewer =="previous"),)
+                        show_interactive_viewer(
+                            image=image,
+                            scale=scale,
+                            pan_enabled=(
+                                st.session_state.viewer_mode == "pan"
+                                and st.session_state.active_viewer == "previous"
+                            ),
+                        )
                         show_metadata(metadata)
                     except Exception as e:
                         st.error(f"영상 표시 오류: {e}")
@@ -307,15 +379,21 @@ def show_review(user):
                         st.session_state.previous_zoom = 1.0
 
                         if st.session_state.active_viewer == "previous":
-                            st.session_state.viewer_mode = "none" 
+                            st.session_state.viewer_mode = "none"
                         st.rerun()
+
     # 오른쪽 : 환자 및 검사 워크리스트 (Firestore 연동)
     with worklist:
         st.subheader("나의 검토 워크리스트")
         st.caption("배정된 환자 및 검사 목록")
 
         try:
-            all_cases = get_cases(keyword="", status_filter="전체", patient_filter="전체",reviewer_email=user["email"])
+            all_cases = get_cases(
+                keyword="",
+                status_filter="전체",
+                patient_filter="전체",
+                reviewer_email=user["email"],
+            )
         except Exception as e:
             st.error(f"Firestore 조회 오류: {e}")
             all_cases = []
@@ -328,8 +406,12 @@ def show_review(user):
         # 1) 환자 선택, 키워드 검색 및 상태 필터
         f_col1, f_col2 = st.columns([1.2, 1])
         with f_col1:
-            selected_patient = st.selectbox("환자 선택 (환자별 검사 조회)", patient_options,
-            key="review_patient_filter",on_change=reset_review_state)
+            selected_patient = st.selectbox(
+                "환자 선택 (환자별 검사 조회)",
+                patient_options,
+                key="review_patient_filter",
+                on_change=reset_review_state,
+            )
         with f_col2:
             status_filter = st.selectbox("상태 필터", ["전체", "접수", "검토 중", "완료"])
 
@@ -339,8 +421,12 @@ def show_review(user):
         )
 
         try:
-            cases = filter_cases( all_cases, keyword=search, 
-                status_filter=status_filter, patient_filter=selected_patient, )
+            cases = filter_cases(
+                all_cases,
+                keyword=search,
+                status_filter=status_filter,
+                patient_filter=selected_patient,
+            )
         except Exception as e:
             st.error(f"Firestore 필터 조회 오류: {e}")
             cases = []
@@ -371,7 +457,7 @@ def show_review(user):
                     st.caption(f"저장된 처리 결과: {len(proc_list)}건")
 
                     c1, c2 = st.columns(2)
-                    
+
                     if c1.button("현재 영상 열기", key=f"cur_{cid}_{idx}", width="stretch"):
                         img_path = Path(case["image_path"])
                         if img_path.exists():
@@ -379,7 +465,7 @@ def show_review(user):
                                 "raw": img_path.read_bytes(),
                                 "filename": img_path.name,
                                 "case_id": cid,
-                                "series":case.get("series") or [],
+                                "series": case.get("series") or [],
                             }
                             st.session_state.selected_case = case
                             st.session_state.replay_state = None
@@ -394,7 +480,7 @@ def show_review(user):
                                 "raw": img_path.read_bytes(),
                                 "filename": img_path.name,
                                 "case_id": cid,
-                                "series":case.get("series") or [],
+                                "series": case.get("series") or [],
                             }
                             st.session_state.previous_zoom = 1.0
                             st.rerun()
@@ -449,83 +535,84 @@ def show_review(user):
                 st.error(f"현재 영상 읽기 오류: {e}")
 
             if cur_bgr is not None:
-             h, w = cur_bgr.shape[:2]
-            replay = st.session_state.replay_state
-            nonce = st.session_state.get("replay_nonce", 0)
+                h, w = cur_bgr.shape[:2]
+                replay = st.session_state.replay_state
+                nonce = st.session_state.get("replay_nonce", 0)
 
-            algo_options = ["CLAHE", "Gaussian", "Canny"]
-            default_algo_idx = (
-                algo_options.index(replay["algo"])
-                if replay and replay.get("algo") in algo_options
-                else 0
-            )
-            algo = st.selectbox(
-                "영상처리 알고리즘",
-                algo_options,
-                index=default_algo_idx,
-                key=f"algo_sel_{nonce}",
-            )
-            params = {}
-            r_params = replay.get("params", {}) if replay and replay.get("algo") == algo else {}
+                algo_options = ["CLAHE", "Gaussian", "Canny"]
+                default_algo_idx = (
+                    algo_options.index(replay["algo"])
+                    if replay and replay.get("algo") in algo_options
+                    else 0
+                )
+                algo = st.selectbox(
+                    "영상처리 알고리즘",
+                    algo_options,
+                    index=default_algo_idx,
+                    key=f"algo_sel_{nonce}",
+                )
+                params = {}
+                r_params = replay.get("params", {}) if replay and replay.get("algo") == algo else {}
 
-            if algo == "CLAHE":
-                p1, p2 = st.columns(2)
-                params["clip_limit"] = p1.slider(
-                    "Clip Limit",
-                    0.5,
-                    8.0,
-                    float(r_params.get("clip_limit", 2.0)),
-                    0.1,
-                    key=f"clahe_clip_{nonce}",
-                )
-                params["tile_grid"] = p2.slider(
-                    "Tile Grid Size",
-                    2,
-                    16,
-                    int(r_params.get("tile_grid", 8)),
-                    2,
-                    key=f"clahe_grid_{nonce}",
-                )
+                if algo == "CLAHE":
+                    p1, p2 = st.columns(2)
+                    params["clip_limit"] = p1.slider(
+                        "Clip Limit",
+                        0.5,
+                        8.0,
+                        float(r_params.get("clip_limit", 2.0)),
+                        0.1,
+                        key=f"clahe_clip_{nonce}",
+                    )
+                    params["tile_grid"] = p2.slider(
+                        "Tile Grid Size",
+                        2,
+                        16,
+                        int(r_params.get("tile_grid", 8)),
+                        2,
+                        key=f"clahe_grid_{nonce}",
+                    )
 
-            elif algo == "Gaussian":
-                p1, p2 = st.columns(2)
-                params["ksize"] = p1.slider(
-                    "커널 크기(홀수)",
-                    1,
-                    21,
-                    int(r_params.get("ksize", 5)),
-                    2,
-                    key=f"gauss_ksize_{nonce}",
-                )
-                params["sigma"] = p2.slider(
-                    "Sigma",
-                    0.1,
-                    10.0,
-                    float(r_params.get("sigma", 1.0)),
-                    0.1,
-                    key=f"gauss_sigma_{nonce}",
-                )
+                elif algo == "Gaussian":
+                    p1, p2 = st.columns(2)
+                    params["ksize"] = p1.slider(
+                        "커널 크기(홀수)",
+                        1,
+                        21,
+                        int(r_params.get("ksize", 5)),
+                        2,
+                        key=f"gauss_ksize_{nonce}",
+                    )
+                    params["sigma"] = p2.slider(
+                        "Sigma",
+                        0.1,
+                        10.0,
+                        float(r_params.get("sigma", 1.0)),
+                        0.1,
+                        key=f"gauss_sigma_{nonce}",
+                    )
 
-            elif algo == "Canny":
-                p1, p2 = st.columns(2)
-                params["th1"] = p1.slider(
-                    "임계값 1 (Low)",
-                    0,
-                    255,
-                    int(r_params.get("th1", 50)),
-                    5,
-                    key=f"canny_th1_{nonce}",
-                )
-                params["th2"] = p2.slider(
-                    "임계값 2 (High)",
-                    0,
-                    255,
-                    int(r_params.get("th2", 150)),
-                    5,
-                    key=f"canny_th2_{nonce}",
-                )
+                elif algo == "Canny":
+                    p1, p2 = st.columns(2)
+                    params["th1"] = p1.slider(
+                        "임계값 1 (Low)",
+                        0,
+                        255,
+                        int(r_params.get("th1", 50)),
+                        5,
+                        key=f"canny_th1_{nonce}",
+                    )
+                    params["th2"] = p2.slider(
+                        "임계값 2 (High)",
+                        0,
+                        255,
+                        int(r_params.get("th2", 150)),
+                        5,
+                        key=f"canny_th2_{nonce}",
+                    )
+
                 processed_bgr = apply_image_algorithm(cur_bgr, algo, params)
-                
+
                 img_col1, img_col2 = st.columns(2)
                 with img_col1:
                     st.caption("원본 현재 영상")
@@ -557,8 +644,16 @@ def show_review(user):
                 def_rh = min(max(1, int(r_roi.get("height", max(1, h // 2)))), h - def_ry)
 
                 roi_c1, roi_c2, roi_c3, roi_c4 = st.columns(4)
-                rx = int(roi_c1.number_input("ROI X", min_value=0, max_value=w - 1, value=def_rx, key=f"roi_x_{nonce}"))
-                ry = int(roi_c2.number_input("ROI Y", min_value=0, max_value=h - 1, value=def_ry, key=f"roi_y_{nonce}"))
+                rx = int(
+                    roi_c1.number_input(
+                        "ROI X", min_value=0, max_value=w - 1, value=def_rx, key=f"roi_x_{nonce}"
+                    )
+                )
+                ry = int(
+                    roi_c2.number_input(
+                        "ROI Y", min_value=0, max_value=h - 1, value=def_ry, key=f"roi_y_{nonce}"
+                    )
+                )
                 rw = int(
                     roi_c3.number_input(
                         "ROI 너비",
@@ -683,19 +778,27 @@ def show_review(user):
                                 )
                                 b_col1, b_col2 = st.columns([1, 1])
                                 out_file = Path(h_out) if h_out else None
-                                if out_file and out_file.exists() and b_col1.button(
-                                 "처리 결과 보기", key=f"hist_view_{sel_cid}_{r_id}_{h_idx}"
+                                if (
+                                    out_file
+                                    and out_file.exists()
+                                    and b_col1.button(
+                                        "처리 결과 보기", key=f"hist_view_{sel_cid}_{r_id}_{h_idx}"
+                                    )
                                 ):
-                                 cur_case_id = (st.session_state.selected_case or {}).get("case_id", sel_cid)
-                                 cur_series = (st.session_state.selected_case or {}).get("series") or []
-                                 st.session_state.current_image = {
-                                 "raw": out_file.read_bytes(),
-                                 "filename": out_file.name,
-                               "case_id": cur_case_id,
-                                "series": cur_series,
-                                 }
-                                 st.session_state.current_zoom = 1.0
-                                 st.rerun()
+                                    cur_case_id = (st.session_state.selected_case or {}).get(
+                                        "case_id", sel_cid
+                                    )
+                                    cur_series = (st.session_state.selected_case or {}).get(
+                                        "series"
+                                    ) or []
+                                    st.session_state.current_image = {
+                                        "raw": out_file.read_bytes(),
+                                        "filename": out_file.name,
+                                        "case_id": cur_case_id,
+                                        "series": cur_series,
+                                    }
+                                    st.session_state.current_zoom = 1.0
+                                    st.rerun()
                                 if b_col2.button(
                                     "설정 재현", key=f"hist_replay_{sel_cid}_{r_id}_{h_idx}"
                                 ):
@@ -705,7 +808,9 @@ def show_review(user):
                                         "roi_target": h_item.get("roi_target", "처리 결과"),
                                         "roi": h_roi,
                                     }
-                                    st.session_state.replay_nonce = st.session_state.get("replay_nonce", 0) + 1
+                                    st.session_state.replay_nonce = (
+                                        st.session_state.get("replay_nonce", 0) + 1
+                                    )
                                     st.rerun()
 
     # 오른쪽 하단 : 검토 및 판독 관리
@@ -768,7 +873,7 @@ def show_review(user):
                 if st.button("검토 상태 및 메모 저장", key=f"btn_save_rev_{cid}"):
                     try:
                         clean_memo = (memo_input or "").strip()
-                        update_case_review(cid, next_status, memo_input, user)
+                        update_case_review(cid, next_status, clean_memo, user)
                         st.session_state.selected_case["status"] = next_status
                         st.session_state.selected_case["reviewer"] = user.get("email")
                         st.success("검토 상태 및 판독 기록이 Firestore에 저장되었습니다.")
