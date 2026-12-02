@@ -669,14 +669,18 @@ def show_review(user):
                                 b_col1, b_col2 = st.columns([1, 1])
                                 out_file = Path(h_out) if h_out else None
                                 if out_file and out_file.exists() and b_col1.button(
-                                    "처리 결과 보기", key=f"hist_view_{sel_cid}_{r_id}_{h_idx}"
+                                 "처리 결과 보기", key=f"hist_view_{sel_cid}_{r_id}_{h_idx}"
                                 ):
-                                    st.session_state.current_image = {
-                                        "raw": out_file.read_bytes(),
-                                        "filename": out_file.name,
-                                    }
-                                    st.session_state.current_zoom = 1.0
-                                    st.rerun()
+                                 cur_case_id = (st.session_state.selected_case or {}).get("case_id", sel_cid)
+                                 cur_series = (st.session_state.selected_case or {}).get("series") or []
+                                 st.session_state.current_image = {
+                                 "raw": out_file.read_bytes(),
+                                 "filename": out_file.name,
+                               "case_id": cur_case_id,
+                                "series": cur_series,
+                                 }
+                                 st.session_state.current_zoom = 1.0
+                                 st.rerun()
                                 if b_col2.button(
                                     "설정 재현", key=f"hist_replay_{sel_cid}_{r_id}_{h_idx}"
                                 ):
