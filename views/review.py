@@ -546,6 +546,7 @@ def show_review(user):
                     roi_target_options,
                     index=default_roi_target_idx,
                     horizontal=True,
+                    key=f"roi_target_{nonce}",
                 )
                 roi_base_bgr = processed_bgr if roi_target == "처리 결과" else cur_bgr
 
@@ -556,14 +557,15 @@ def show_review(user):
                 def_rh = min(max(1, int(r_roi.get("height", max(1, h // 2)))), h - def_ry)
 
                 roi_c1, roi_c2, roi_c3, roi_c4 = st.columns(4)
-                rx = int(roi_c1.number_input("ROI X", min_value=0, max_value=w - 1, value=def_rx))
-                ry = int(roi_c2.number_input("ROI Y", min_value=0, max_value=h - 1, value=def_ry))
+                rx = int(roi_c1.number_input("ROI X", min_value=0, max_value=w - 1, value=def_rx, key=f"roi_x_{nonce}"))
+                ry = int(roi_c2.number_input("ROI Y", min_value=0, max_value=h - 1, value=def_ry, key=f"roi_y_{nonce}"))
                 rw = int(
                     roi_c3.number_input(
                         "ROI 너비",
                         min_value=1,
                         max_value=w - rx,
                         value=min(def_rw, w - rx),
+                        key=f"roi_w_{nonce}",
                     )
                 )
                 rh = int(
@@ -572,6 +574,7 @@ def show_review(user):
                         min_value=1,
                         max_value=h - ry,
                         value=min(def_rh, h - ry),
+                        key=f"roi_h_{nonce}",
                     )
                 )
 
