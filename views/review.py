@@ -767,6 +767,7 @@ def show_review(user):
 
                 if st.button("검토 상태 및 메모 저장", key=f"btn_save_rev_{cid}"):
                     try:
+                        clean_memo = (memo_input or "").strip()
                         update_case_review(cid, next_status, memo_input, user)
                         st.session_state.selected_case["status"] = next_status
                         st.session_state.selected_case["reviewer"] = user.get("email")
