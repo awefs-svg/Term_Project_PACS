@@ -2,6 +2,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import re
 import streamlit as st
 
 from imaging.dicom_series import group_series, sorted_series
@@ -19,7 +20,8 @@ from views.common import (
     show_metadata,
 )
 
-# 다중 DICOM 영상 분류 및 저장 
+
+# 다중 DICOM 영상 분류 및 저장
 def save_dicom_series(files, study_dir):
     series_info = []
     with TemporaryDirectory() as temp_dir:
@@ -46,12 +48,19 @@ def save_dicom_series(files, study_dir):
             series_dir = study_dir / "series" / str(series_number)
             series_dir.mkdir(parents=True, exist_ok=True)
             slice_paths = []
-            for slice_number, (path, ds) in enumerate(pairs, start =1):
+            for slice_number, (path, ds) in enumerate(pairs, start=1):
                 save_path = series_dir / f"{slice_number:04d}.dcm"
                 save_path.write_bytes(path.read_bytes())
                 slice_paths.append(save_path.as_posix())
-            series_info.append({"series_uid": uid, "slice_count":len(slice_paths), "slice_paths":slice_paths,})
+            series_info.append(
+                {
+                    "series_uid": uid,
+                    "slice_count": len(slice_paths),
+                    "slice_paths": slice_paths,
+                }
+            )
         return series_info
+
 
 # 등록 담당자 전용 화면
 def show_registration(user):
@@ -67,9 +76,18 @@ def show_registration(user):
         new_study_id = st.text_input("검사 ID", placeholder="예: STUDY-2026-001")
         new_exam_type = st.text_input("검사 구분", placeholder="예: Brain CT (모의)")
         new_reg_date = st.date_input("등록일", value=date.today())
-        files = st.file_uploader("영상 업로드", type=["png", "jpg", "jpeg", "dcm"], accept_multiple_files=True,)
+        files = st.file_uploader(
+            "영상 업로드",
+            type=["png", "jpg", "jpeg", "dcm"],
+            accept_multiple_files=True,
+        )
 
-        submitted = st.button("검사 및 영상 등록", type="primary", width="stretch", disabled=not files,)
+        submitted = st.button(
+            "검사 및 영상 등록",
+            type="primary",
+            width="stretch",
+            disabled=not files,
+        )
 
     with preview_col:
         st.subheader("업로드 영상 미리보기")
@@ -97,14 +115,24 @@ def show_registration(user):
                     st.success("대표 영상 확인 완료")
 
                     if submitted:
-                        clean_patient = new_patient_id.strip() or "PAT-UNKNOWN"
-                        clean_study = new_study_id.strip()
-                        clean_exam = new_exam_type.strip()
+                        clean_patient = (new_patient_id or "").strip()
+                        clean_study = (new_study_id or "").strip()
+                        clean_exam = (new_exam_type or "").strip()
                         reg_date_str = new_reg_date.strftime("%Y-%m-%d")
-                    
-                        if not clean_study or not clean_exam:
-                            raise ValueError("검사 ID와 검사 구분을 모두 입력하세요.")
-                        
+
+                        if not clean_patient or not clean_study or not clean_exam:
+                            raise ValueError("환자 ID, 검사 ID, 검사 구분을 모두 입력하세요.")
+
+                        id_pattern = r"^[A-Za-z0-9_-]+$"
+                        if not re.match(id_pattern, clean_patient):
+                            raise ValueError(
+                                "환자 ID는 영문, 숫자, 하이픈(-), 언더바(_)만 사용할 수 있습니다."
+                            )
+                        if not re.match(id_pattern, clean_study):
+                            raise ValueError(
+                                "검사 ID는 영문, 숫자, 하이픈(-), 언더바(_)만 사용할 수 있습니다."
+                            )
+
                         if user["role"] != "등록 담당자":
                             raise PermissionError("등록 권한이 없습니다.")
                         if get_db().collection("cases").document(clean_study).get().exists:
@@ -124,9 +152,16 @@ def show_registration(user):
                             save_path.write_bytes(file.getvalue())
                             image_path = save_path.as_posix()
                         # Firestore 검사 정보 저장
-                        create_case( case_id=clean_study, exam_type=clean_exam, image_path=image_path, user=user,
-                                    patient_id=clean_patient, registered_date=reg_date_str,
-                                    storage_dir=study_dir.as_posix(), series=series_info)
+                        create_case(
+                            case_id=clean_study,
+                            exam_type=clean_exam,
+                            image_path=image_path,
+                            user=user,
+                            patient_id=clean_patient,
+                            registered_date=reg_date_str,
+                            storage_dir=study_dir.as_posix(),
+                            series=series_info,
+                        )
                         st.success("환자 및 검사 영상 등록 완료")
                         st.rerun()
                 except Exception as e:
@@ -138,13 +173,14 @@ def show_registration(user):
         all_cases = get_cases(keyword="", status_filter="전체", patient_filter="전체")
     except Exception as e:
         st.error(f"Firestore 조회 오류: {e}")
-        return 
+        return
 
     # 환자 선택 목록
     patient_ids = sorted(
-        {c.get("patient_id", "PAT-UNKNOWN") for c in all_cases if c.get("patient_id")})
+        {c.get("patient_id", "PAT-UNKNOWN") for c in all_cases if c.get("patient_id")}
+    )
     patient_options = ["전체"] + patient_ids
-    
+
     # 검색 및 상태 필터
     f_col1, f_col2, f_col3 = st.columns([1, 1, 2])
     with f_col1:
@@ -154,12 +190,18 @@ def show_registration(user):
     with f_col3:
         search = st.text_input(
             "환자 및 검사 검색",
-            placeholder="환자 ID / 검사 ID / 검사 정보",)
+            placeholder="환자 ID / 검사 ID / 검사 정보",
+        )
 
     # 검색 조건 적용
-    cases = filter_cases( all_cases, keyword=search, 
-            status_filter=status_filter, patient_filter=selected_patient, )
-    st.caption(f"전체 검사{len(all_cases)}건 | 검색 결과{len(cases)}건")
+    clean_search = (search or "").strip()
+    cases = filter_cases(
+        all_cases,
+        keyword=clean_search,
+        status_filter=status_filter,
+        patient_filter=selected_patient,
+    )
+    st.caption(f"전체 검사 {len(all_cases)}건 | 검색 결과 {len(cases)}건")
 
     # 검색 결과 출력
     if not cases:
@@ -167,36 +209,47 @@ def show_registration(user):
         return
     rows = []
     for case in cases:
-        rows.append({
-        "환자 ID": case.get("patient_id", "PAT-UNKNOWN"),
-        "검사 ID": case.get("study_id", case["case_id"]),
-        "검사 구분": case.get("exam_type", "-"),
-        "등록일": case.get("registered_date", "-"),
-        "상태" :case.get("status") or "접수",
-        "검토 담당자": case.get("assigned_reviewer") or "미배정",
-        "영상 수" : sum(s.get("slice_count",0)for s in (case.get("series") or [])) or 1, })
-    
-    st.dataframe(rows, hide_index=True, width="stretch",)
+        rows.append(
+            {
+                "환자 ID": case.get("patient_id", "PAT-UNKNOWN"),
+                "검사 ID": case.get("study_id", case["case_id"]),
+                "검사 구분": case.get("exam_type", "-"),
+                "등록일": case.get("registered_date", "-"),
+                "상태": case.get("status") or "접수",
+                "검토 담당자": case.get("assigned_reviewer") or "미배정",
+                "영상 수": sum(s.get("slice_count", 0) for s in (case.get("series") or [])) or 1,
+            }
+        )
+
+    st.dataframe(rows, hide_index=True, width="stretch")
 
     # 검토 담당자 배정
     st.markdown("**검토 담당자 배정**")
-    case_map ={case["case_id"]: case for case in cases}
+    case_map = {case["case_id"]: case for case in cases}
 
     a_col1, a_col2 = st.columns(2)
 
     with a_col1:
-        selected_case_id = st.selectbox("검사 선택", list(case_map.keys()),)
-    
+        selected_case_id = st.selectbox("검사 선택", list(case_map.keys()))
+
     selected_case = case_map[selected_case_id]
 
     with a_col2:
-        reviewer_input = st.text_input("검토 담당자", value=selected_case.get("assigned_reviewer") or "",
-                                       placeholder="예: reviewer@test.com", key=f"reg_assign_{selected_case_id}",)
-    if st.button("검토 담당자 배정"):
-        try:
-            saved_rev = assign_case_reviewer(selected_case_id,
-                                             reviewer_input, user,)
-            st.success(f"검토 담당자 배정 완료: {saved_rev}")
-            st.rerun()
-        except Exception as e:
-            st.error(str(e))
+        reviewer_input = st.text_input(
+            "검토 담당자",
+            value=selected_case.get("assigned_reviewer") or "",
+            placeholder="예: reviewer@test.com",
+            key=f"reg_assign_{selected_case_id}",
+        )
+        if st.button("검토 담당자 배정"):
+            try:
+                clean_reviewer = (reviewer_input or "").strip()
+                saved_rev = assign_case_reviewer(
+                    selected_case_id,
+                    clean_reviewer,
+                    user,
+                )
+                st.success(f"검토 담당자 배정 완료: {saved_rev}")
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
