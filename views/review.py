@@ -449,69 +449,81 @@ def show_review(user):
                 st.error(f"현재 영상 읽기 오류: {e}")
 
             if cur_bgr is not None:
-                h, w = cur_bgr.shape[:2]
-                replay = st.session_state.replay_state
+             h, w = cur_bgr.shape[:2]
+            replay = st.session_state.replay_state
+            nonce = st.session_state.get("replay_nonce", 0)
 
-                algo_options = ["CLAHE", "Gaussian", "Canny"]
-                default_algo_idx = (
-                    algo_options.index(replay["algo"])
-                    if replay and replay.get("algo") in algo_options
-                    else 0
+            algo_options = ["CLAHE", "Gaussian", "Canny"]
+            default_algo_idx = (
+                algo_options.index(replay["algo"])
+                if replay and replay.get("algo") in algo_options
+                else 0
+            )
+            algo = st.selectbox(
+                "영상처리 알고리즘",
+                algo_options,
+                index=default_algo_idx,
+                key=f"algo_sel_{nonce}",
+            )
+            params = {}
+            r_params = replay.get("params", {}) if replay and replay.get("algo") == algo else {}
+
+            if algo == "CLAHE":
+                p1, p2 = st.columns(2)
+                params["clip_limit"] = p1.slider(
+                    "Clip Limit",
+                    0.5,
+                    8.0,
+                    float(r_params.get("clip_limit", 2.0)),
+                    0.1,
+                    key=f"clahe_clip_{nonce}",
                 )
-                algo = st.selectbox("영상처리 알고리즘", algo_options, index=default_algo_idx)
-                params = {}
-                r_params = replay.get("params", {}) if replay and replay.get("algo") == algo else {}
+                params["tile_grid"] = p2.slider(
+                    "Tile Grid Size",
+                    2,
+                    16,
+                    int(r_params.get("tile_grid", 8)),
+                    2,
+                    key=f"clahe_grid_{nonce}",
+                )
 
-                if algo == "CLAHE":
-                    p1, p2 = st.columns(2)
-                    params["clip_limit"] = p1.slider(
-                        "Clip Limit",
-                        0.5,
-                        8.0,
-                        float(r_params.get("clip_limit", 2.0)),
-                        0.1,
-                    )
-                    params["tile_grid"] = p2.slider(
-                        "Tile Grid Size",
-                        2,
-                        16,
-                        int(r_params.get("tile_grid", 8)),
-                        2,
-                    )
+            elif algo == "Gaussian":
+                p1, p2 = st.columns(2)
+                params["ksize"] = p1.slider(
+                    "커널 크기(홀수)",
+                    1,
+                    21,
+                    int(r_params.get("ksize", 5)),
+                    2,
+                    key=f"gauss_ksize_{nonce}",
+                )
+                params["sigma"] = p2.slider(
+                    "Sigma",
+                    0.1,
+                    10.0,
+                    float(r_params.get("sigma", 1.0)),
+                    0.1,
+                    key=f"gauss_sigma_{nonce}",
+                )
 
-                elif algo == "Gaussian":
-                    p1, p2 = st.columns(2)
-                    params["ksize"] = p1.slider(
-                        "커널 크기(홀수)",
-                        1,
-                        21,
-                        int(r_params.get("ksize", 5)),
-                        2,
-                    )
-                    params["sigma"] = p2.slider(
-                        "Sigma",
-                        0.1,
-                        10.0,
-                        float(r_params.get("sigma", 1.0)),
-                        0.1,
-                    )
-
-                elif algo == "Canny":
-                    p1, p2 = st.columns(2)
-                    params["th1"] = p1.slider(
-                        "임계값 1 (Low)",
-                        0,
-                        255,
-                        int(r_params.get("th1", 50)),
-                        5,
-                    )
-                    params["th2"] = p2.slider(
-                        "임계값 2 (High)",
-                        0,
-                        255,
-                        int(r_params.get("th2", 150)),
-                        5,
-                    )
+            elif algo == "Canny":
+                p1, p2 = st.columns(2)
+                params["th1"] = p1.slider(
+                    "임계값 1 (Low)",
+                    0,
+                    255,
+                    int(r_params.get("th1", 50)),
+                    5,
+                    key=f"canny_th1_{nonce}",
+                )
+                params["th2"] = p2.slider(
+                    "임계값 2 (High)",
+                    0,
+                    255,
+                    int(r_params.get("th2", 150)),
+                    5,
+                    key=f"canny_th2_{nonce}",
+                )
                 processed_bgr = apply_image_algorithm(cur_bgr, algo, params)
                 
                 img_col1, img_col2 = st.columns(2)
