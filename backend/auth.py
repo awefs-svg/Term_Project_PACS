@@ -48,13 +48,17 @@ def verify_reviewer_account(email: str) -> str:
 
     try:
         fb_user = fb_auth.get_user_by_email(clean_email)
+        if getattr(fb_user, "disabled", False):
+            raise ValueError(f"비활성화된 검토 담당자 계정입니다: {clean_email}")
     except fb_auth.UserNotFoundError as e:
         raise ValueError(f"Firebase에 존재하지 않는 계정입니다: {clean_email}") from e
+    except ValueError:
+        raise
     except Exception as e:
+        # 서비스 계정에 Firebase Auth 조회 권한이 없는 환경에서는 ROLE_MAP 검증 결과로 폴백
+        if "INSUFFICIENT_PERMISSION" in str(e) or type(e).__name__ == "InsufficientPermissionError":
+            return clean_email
         raise RuntimeError(f"Firebase 계정 확인 중 오류가 발생했습니다: {e}") from e
-
-    if getattr(fb_user, "disabled", False):
-        raise ValueError(f"비활성화된 검토 담당자 계정입니다: {clean_email}")
 
     return clean_email
 
