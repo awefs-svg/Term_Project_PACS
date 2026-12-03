@@ -30,7 +30,13 @@ thumbnail_component = st.components.v2.component(
         border-radius: 5px;
         background: black; }
     .thumbnail-item:active{
-        cursor: grabbing; }""",
+        cursor: grabbing; }
+    .thumbnail-item.selected {
+        outline: 2px solid #4A90E2;
+        outline-offset: -2px;
+        border-radius: 6px;
+        background: rgba(74, 144, 226, 0.1); }
+    """,
     js = """
     export default function(component){
     const {parentElement, data,setTriggerValue} = component;
@@ -39,7 +45,10 @@ thumbnail_component = st.components.v2.component(
      for (const item of data.items) {
         const card = document.createElement("div");
         card.className = "thumbnail-item";
-        card.draggable = true;
+        if (!data.draggable && item.payload.series_index === data.selected_index){
+            card.classList.add("selected"); }
+        card.draggable = data.draggable;
+        card.style.cursor = data.draggable ? "grab" : "pointer";
 
         const image = document.createElement("img");
         image.src = item.image;
@@ -48,13 +57,21 @@ thumbnail_component = st.components.v2.component(
         label.textContent = item.label;
         card.append(image, label);
         card.addEventListener("dragstart", (event) => {
+            if (!data.draggable){
+                event.preventDefault();
+                return; }
             event.dataTransfer.setData(
-            "application/x-pacs",
-            JSON.stringify(item.payload));
-            event.dataTransfer.effectAllowed = "copy";});
+                "application/x-pacs",
+                JSON.stringify(item.payload));
+                event.dataTransfer.effectAllowed = "copy";});
 
         card.addEventListener("click", () => {
-        setTriggerValue("selected", item.payload);});
+        if (!data.draggable){
+            list.querySelectorAll(".thumbnail-item").forEach(
+                element => element.classList.remove("selected"));
+            card.classList.add("selected");
+            setTriggerValue("selected", item.payload); } 
+        });
         list.appendChild(card);} }""", )
 drop_component=st.components.v2.component(
     "pacs_drop_target",
@@ -64,10 +81,15 @@ drop_component=st.components.v2.component(
     .drop-zone{
         border:2px dashed #808080;
         border-radius: 6px;
-        padding: 16px;
+        min-height: 350px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
         text-align: center;
         font-size: 13px;
-        color: #808080;}
+        color: #808080;
+        background: rgba(128, 128, 128, 0.03); }
     .drop-zone.drag-over{
         border-color: #4A90E2;
         background: rgba(74, 144, 226, 0.15); }""",
@@ -94,8 +116,8 @@ drop_component=st.components.v2.component(
 }""",)
 
 # 드래그 가능한 썸네일 목록 표시
-def show_draggable_thumbnails(items, key):
-    return thumbnail_component( data={"items" : items},
+def show_draggable_thumbnails(items, key, draggable=True , selected_index = None):
+    return thumbnail_component( data={"items" : items, "draggable": draggable, "selected_index": selected_index, },
                                key=key, on_selected_change=lambda:None, )
 # 영상 드롭 영역 표시
 def show_drop_target(viewer_key):

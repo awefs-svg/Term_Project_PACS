@@ -79,7 +79,7 @@ def load_image_file(file_path):
     return {"raw":raw, "filename": path.name, "selected_path":to_storage_posix(path), }
 
 # 의료영상 썸네일 생성
-@st.cache_data(max_entries=128, show_spinner=False)
+@st.cache_data(max_entries=1024, show_spinner=False)
 def create_thumbnail(raw, filename):
     image, channels, metadata = decode_image(raw,filename)
     h, w = image.shape[:2]
@@ -99,29 +99,25 @@ def select_ct_slice(image_data, viewer_key):
     case_id = image_data["case_id"]
     key = f"{viewer_key}_{case_id}"
 
-    # CT 시리즈 선택
-    series_index = st.selectbox(
-        "CT 시리즈 선택",
-        range(len(series)),
-        format_func=lambda i: f"series{i+1}({series[i]['slice_count']}장)",
-        key=f"{key}_series",
-    )
+    # 현재 뷰어에 등록된 CT 시리즈
+    series_index = image_data.get("series_index", 0)
+    st.caption(f"Series {series_index + 1}"
+               f"({len(series[series_index]['slice_paths'])}장)")
     slice_paths = series[series_index]["slice_paths"]
     if not slice_paths:
         raise ValueError("선택한 시리즈에 영상이 없습니다.")
 
     # 슬라이스 선택
+    slice_key = f"{key}_slice_{series_index}"
+    if slice_key not in st.session_state:
+        st.session_state[slice_key] = 1
     if len(slice_paths) > 1:
-        index = (
-            st.slider(
+        index = st.slider(
                 "슬라이스 선택",
-                1,
-                len(slice_paths),
-                1,
-                key=f"{key}_slice_{series_index}",
-            )
-            - 1
-        )
+                min_value = 1,
+                max_value = len(slice_paths),
+                key=slice_key,
+            ) - 1
     else:
         index = 0
 
@@ -243,14 +239,51 @@ def open_series(case, series_index, viewer_key, slice_index = None):
     st.session_state[f"{viewer_key}_image"] = {
         **image_data, "case_id":cid,
         "patient_id": pid, "series":series_list,
+        "series_index": series_index,
     }
     # 시리즈 및 슬라이스 선택 상태 저장
     key = f"{viewer_key}_{cid}"
-    st.session_state[f"{key}_series"] = series_index
     st.session_state[f"{key}_slice_{series_index}"] = slice_index + 1
     st.session_state[f"{viewer_key}_zoom"] = 1.0
     st.session_state.active_viewer = viewer_key
     st.session_state.viewer_mode = "none"
+
+# 일반 단일 영상을 뷰어에 표시
+def open_single_image(case, viewer_key):
+    cid = case["case_id"]
+    pid = case["patient_id"]
+    image_data = load_image_file(case.get("image_path"))
+    # 동일 환자 비교 제한
+    if viewer_key == "previous":
+        current_image = st.session_state.current_image
+        if current_image is not None:
+            if current_image.get("patient_id") != pid:
+                raise ValueError("동일 환자의 검사 영상만 비교할 수 있습니다.")
+    else:
+        previous_image = st.session_state.previous_image
+        if previous_image is not None:
+            if previous_image.get("patient_id") != pid:
+                st.session_state.previous_image = None
+                st.session_state.previous_zoom = 1.0
+        st.session_state.selected_case = case
+        st.session_state.replay_state = None
+    st.session_state[f"{viewer_key}_image"] = {
+        **image_data,
+        "case_id": cid,
+        "patient_id": pid,
+    }
+    st.session_state[f"{viewer_key}_zoom"] = 1.0
+    st.session_state.active_viewer = viewer_key
+    st.session_state.viewer_mode = "none"
+
+# Drop된 영상 정보에 따라 영상 조회
+def open_dropped_image(case, payload, viewer_key):
+    series_index = payload.get("series_index")
+    slice_index = payload.get("slice_index")
+    if series_index is None:
+        open_single_image(case, viewer_key)
+    else:
+        open_series(case, series_index, viewer_key, slice_index,)
 
 # 시리즈 선택 버튼 콜백
 def select_series(case, series_index, viewer_key, slice_index = None):
@@ -266,6 +299,18 @@ def show_review(user):
         st.error("검토 권한이 없습니다.")
         return
     st.subheader("의료영상 조회 및 검토")
+
+    # 이전 실행에서 전달된 Drop 이벤트 처리
+    pending_drop = st.session_state.pop("pending_drop", None)
+    if pending_drop is not None:
+        try:
+            open_dropped_image(
+                pending_drop["case"],
+                pending_drop["payload"],
+                pending_drop["viewer_key"],
+            )
+        except Exception as e:
+            st.error(f"영상 조회 실패: {e}")
 
     # 시리즈 조회 오류 표시
     if st.session_state.get("series_error"):
@@ -388,9 +433,9 @@ def show_review(user):
                     type="primary" if st.session_state.active_viewer == "current" else "secondary",
                     width="stretch",
                 )
-                current_drop = show_drop_target("current")
+                current_drop = None
                 if st.session_state.current_image is None:
-                    st.info("영상 없음")
+                    current_drop = show_drop_target("current")
                 else:
                     try:
                         st.session_state.current_image = select_ct_slice(
@@ -447,10 +492,10 @@ def show_review(user):
                     type="primary" if st.session_state.active_viewer == "previous" else "secondary",
                     width="stretch",
                 )
-                previous_drop = show_drop_target("previous")
+                previous_drop = None
 
                 if st.session_state.previous_image is None:
-                    st.info("영상 없음")
+                    previous_drop = show_drop_target("previous")
                 else:
                     try:
                         st.session_state.previous_image = select_ct_slice(
@@ -590,21 +635,38 @@ def show_review(user):
                                                      "payload":{"case_id" : cid, "series_index":s_idx, "slice_index":middle_index,},})
                             except Exception as e:
                                 st.caption(f"미리보기 생성 실패: {e}")
-                        # 대표 영상 가로 배치
-                        result = show_draggable_thumbnails(series_items,key=f"series_thumbnails_{cid}",)
                         # 선택된 시리즈 저장
                         series_key = f"thumbnail_series_{cid}"
                         if series_key not in st.session_state:
                             st.session_state[series_key] = 0
+                        # 대표 영상 가로 배치
+                        result = show_draggable_thumbnails(series_items,key=f"series_thumbnails_{cid}"
+                                                           , draggable=False, selected_index=st.session_state[series_key],)
                         if result.selected:
-                            st.session_state[series_key] = (result.selected["series_index"])
+                            new_series = result.selected["series_index"]
+                            if new_series != st.session_state[series_key]:
+                                st.session_state[series_key] = new_series
+                                st.rerun()
                         selected_series = st.session_state[series_key]
                         st.caption(f"Series {selected_series + 1} 개별 영상")
 
                         # 선택한 시리즈의 슬라이스 목록
                         slice_paths = series_list[selected_series].get("slice_paths") or []
+
+                        # 페이지당 24장의 썸네일 표시 ( 슬라이스 썸네일 로딩을 최적화하기 위해 )
+                        page_size = 24
+                        total_slices = len(slice_paths)
+                        total_pages = max(1, (total_slices + page_size - 1 ) // page_size )
+                        page = st.number_input("썸네일 페이지", min_value=1, max_value=total_pages,
+                                                value=1, step=1, key=f"thumbnail_page_{cid}_{selected_series}",)
+                        start_idx = (page - 1) * page_size
+                        end_idx = min(start_idx + page_size, total_slices)
+                        st.caption(f"Slice {start_idx + 1} ~ {end_idx} / 전체 {total_slices}장"
+                                   if total_slices else "슬라이스 없음")
                         slice_items = []
-                        for slice_idx, file_path in enumerate(slice_paths):
+                    
+                        for slice_idx in range(start_idx, end_idx):
+                            file_path = slice_paths[slice_idx]
                             try:
                                 path = resolve_storage_path(file_path)
                                 thumbnail, channels = create_thumbnail(path.read_bytes(), path.name,)
@@ -680,7 +742,7 @@ def show_review(user):
                                 a_overlay_raw = a_item.get("overlay_path","")
 
                                 ac1, ac2 = st.columns([2.5, 1])
-                                ac1.cpation(f"`{a_model}` · `{a_saved_at}` · `{a_overlay_raw}`")
+                                ac1.caption(f"`{a_model}` · `{a_saved_at}` · `{a_overlay_raw}`")
                                 try:
                                     a_overlay = resolve_storage_path(a_overlay_raw)
                                 except Exception:
@@ -709,6 +771,24 @@ def show_review(user):
         st.divider()
 
     # 왼쪽 하단 : 영상처리 및 ROI 분석
+
+    # 현재 및 과거 뷰어의 Drop 이벤트 확인
+    for viewer_key, drop_result in [("current",current_drop), ("previous", previous_drop),]:
+        if drop_result is not None and drop_result.dropped:
+            payload = drop_result.dropped
+            dropped_case_id = payload.get("case_id")
+            # 접근 가능한 검사 중 Drop된 검사 검색
+            dropped_case = next((case for case in all_cases if case["case_id"] == dropped_case_id), None,)
+            if dropped_case is None:
+                st.error("조회할 수 없는 검사입니다.")
+                continue
+            st.session_state.pending_drop ={
+                "case":dropped_case,
+                "payload": payload,
+                "viewer_key": viewer_key,
+            }
+            st.rerun()
+
     with viewer:
         st.subheader("영상처리 및 ROI 분석")
 
@@ -1026,7 +1106,7 @@ def show_review(user):
     with worklist:
         st.subheader("검토 및 판독 관리")
         if st.session_state.selected_case is None:
-            st.info("워크리스트에서 '현재 영상 열기'로 검사를 선택하면 검토 및 판독 기록을 관리할 수 있습니다.")
+            st.info("워크리스트의 영상 썸네일을 현재 영상 뷰어에 끌어다 놓으면 검토 및 판독 기록을 관리할 수 있습니다. ")
         else:
             sel = st.session_state.selected_case
             cid = sel["case_id"]
