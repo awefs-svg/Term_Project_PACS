@@ -325,7 +325,7 @@ def show_review(user):
     pending_drop = st.session_state.pop("pending_drop", None)
     if pending_drop is not None:
         try:
-            dropped_case = get_case_by_id(pending_drop["casse"]["case_id"], user=user)
+            dropped_case = get_case_by_id(pending_drop["case"]["case_id"], user=user)
             open_dropped_image(
                 dropped_case,
                 pending_drop["payload"],
