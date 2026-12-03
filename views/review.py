@@ -153,14 +153,24 @@ def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarra
 
         return cv2.GaussianBlur(bgr, (k, k), sigmaX=sigma)
     if algo == "Canny":
+        try:
+            th1 = int(params["th1"])
+            th2 = int(params["th2"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError("Canny 임계값(Low/High)이 올바르지 않습니다.") from e
+
+        if th1 < 0 or th1 > 255 or th2 < 0 or th2 > 255:
+            raise ValueError("Canny 임계값은 0~255 범위여야 합니다.")
+        if th1 >= th2:
+            raise ValueError("Low Threshold는 High Threshold보다 작아야 합니다.")
+
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         edges = cv2.Canny(
             gray,
-            threshold1=int(params["th1"]),
-            threshold2=int(params["th2"]),
+            threshold1=th1,
+            threshold2=th2,
         )
         return cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
-    return bgr.copy()
 
 
 # 영상처리를 위한 BGR 영상 변환
@@ -682,7 +692,13 @@ def show_review(user):
                         key=f"canny_th2_{nonce}",
                     )
 
-                processed_bgr = apply_image_algorithm(cur_bgr, algo, params)
+                proc_error = None
+                try:
+                    processed_bgr = apply_image_algorithm(cur_bgr, algo, params)
+                except ValueError as e:
+                    proc_error = str(e)
+                    processed_bgr = None
+                    st.error(f"파라미터 오류: {proc_error}")
 
                 img_col1, img_col2 = st.columns(2)
                 with img_col1:
@@ -690,7 +706,10 @@ def show_review(user):
                     st.image(cur_bgr, channels="BGR")
                 with img_col2:
                     st.caption(f"처리 결과 ({algo})")
-                    st.image(processed_bgr, channels="BGR")
+                    if processed_bgr is not None:
+                        st.image(processed_bgr, channels="BGR")
+                    else:
+                        st.warning("유효한 파라미터를 설정하면 처리 결과가 표시됩니다.")
 
                 st.markdown("**ROI(관심 영역) 설정 및 히스토그램**")
                 roi_target_options = ["처리 결과", "원본 현재 영상"]
@@ -706,7 +725,11 @@ def show_review(user):
                     horizontal=True,
                     key=f"roi_target_{nonce}",
                 )
-                roi_base_bgr = processed_bgr if roi_target == "처리 결과" else cur_bgr
+                roi_base_bgr = (
+                    processed_bgr
+                    if (roi_target == "처리 결과" and processed_bgr is not None)
+                    else cur_bgr
+                )
 
                 r_roi = replay.get("roi", {}) if replay else {}
                 def_rx = min(max(0, int(r_roi.get("x", w // 4))), w - 1)
@@ -760,6 +783,27 @@ def show_review(user):
                 m2.metric("표준 편차", f"{roi_stats['std']:.1f}")
                 m3.metric("최솟값", f"{roi_stats['min']}")
                 m4.metric("최댓값", f"{roi_stats['max']}")
+# #11 Canny 경계 픽셀 정량 분석 (ROI 내부 경계 픽셀 수 및 비율)
+                if algo == "Canny" and processed_bgr is not None:
+                    canny_roi_gray = cv2.cvtColor(
+                        processed_bgr[ry : ry + rh, rx : rx + rw], cv2.COLOR_BGR2GRAY
+                    )
+                    total_roi_pixels = int(canny_roi_gray.size)
+                    edge_pixel_count = int(np.count_nonzero(canny_roi_gray > 0))
+                    edge_pixel_ratio = (
+                        round((edge_pixel_count / total_roi_pixels) * 100.0, 2)
+                        if total_roi_pixels > 0
+                        else 0.0
+                    )
+                    roi_stats["roi_total_pixels"] = total_roi_pixels
+                    roi_stats["edge_pixel_count"] = edge_pixel_count
+                    roi_stats["edge_pixel_ratio"] = edge_pixel_ratio
+
+                    e1, e2, e3 = st.columns(3)
+                    e1.metric("ROI 전체 픽셀 수", f"{total_roi_pixels:,}")
+                    e2.metric("검출 경계 픽셀 수", f"{edge_pixel_count:,}")
+                    e3.metric("경계 픽셀 비율", f"{edge_pixel_ratio:.2f}%")
+                    st.caption("※ 검출된 경계 픽셀 수가 많다는 이유만으로 검출 성능이 우수하다고 판단할 수 없습니다.")
 
                 roi_view_col, hist_col = st.columns([1, 1.4])
                 with roi_view_col:
@@ -775,7 +819,10 @@ def show_review(user):
                 if st.session_state.selected_case is not None:
                     sel_case = st.session_state.selected_case
                     target_study_id = sel_case.get("study_id", sel_case["case_id"])
-                    if st.button("처리 결과 저장 (검사 폴더 & DB 기록)"):
+                    if st.button(
+                        "처리 결과 저장 (검사 폴더 & DB 기록)",
+                        disabled=processed_bgr is None,
+                    ):
                         saved_file_path: Path | None = None
                         try:
                             saved_path = save_processed_image(target_study_id, algo, processed_bgr)
