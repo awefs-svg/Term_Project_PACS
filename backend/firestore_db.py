@@ -4,14 +4,33 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 import streamlit as st
 
+from backend.auth import is_valid_reviewer, require_permission
+
+
+def _resolve_user(user: dict | None = None) -> dict | None:
+    """명시적으로 전달된 사용자 또는 현재 로그인 세션 사용자 반환"""
+    if user is not None:
+        return user
+    return st.session_state.get("user")
+
 
 def get_db():
     """Firebase Admin SDK 초기화 및 Firestore 클라이언트 반환"""
-    if not firebase_admin._apps:
-        cred_dict = dict(st.secrets["firebase_service_account"])
-        cred = credentials.Certificate(cred_dict)
-        firebase_admin.initialize_app(cred)
-    return firestore.client()
+    try:
+        if not firebase_admin._apps:
+            if "firebase_service_account" not in st.secrets:
+                raise RuntimeError(
+                    "Firebase 서비스 계정 설정(firebase_service_account)이 누락되었습니다. "
+                    ".streamlit/secrets.toml 파일을 확인하세요."
+                )
+            cred_dict = dict(st.secrets["firebase_service_account"])
+            cred = credentials.Certificate(cred_dict)
+            firebase_admin.initialize_app(cred)
+        return firestore.client()
+    except RuntimeError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"Firestore 연결 및 초기화에 실패했습니다: {e}") from e
 
 
 def create_case(
@@ -26,8 +45,11 @@ def create_case(
     series: list[dict] | None = None,
 ):
     """신규 모의 케이스 등록 (등록 담당자 권한 필요)"""
-    if user.get("role") != "등록 담당자":
-        raise PermissionError("케이스 등록 권한이 없습니다. (등록 담당자 전용)")
+    require_permission(
+        user,
+        ["등록 담당자"],
+        "케이스 등록 권한이 없습니다. (등록 담당자 전용)",
+    )
 
     clean_case_id = (case_id or "").strip()
     clean_study_id = (study_id or clean_case_id).strip()
@@ -72,8 +94,14 @@ def create_case(
     })
 
 
-def record_processed_image(case_id: str, result_info: dict):
+def record_processed_image(case_id: str, result_info: dict, user: dict | None = None):
     """검사 문서에 저장된 영상처리 결과 메타데이터를 누적 기록"""
+    require_permission(
+        _resolve_user(user),
+        ["검토 담당자"],
+        "영상처리 결과 저장 권한이 없습니다. (검토 담당자 전용)",
+    )
+
     db = get_db()
     doc_ref = db.collection("cases").document(case_id)
     snap = doc_ref.get()
@@ -90,8 +118,14 @@ def record_processed_image(case_id: str, result_info: dict):
     return existing
 
 
-def record_processing_history(case_id: str, history_item: dict):
+def record_processing_history(case_id: str, history_item: dict, user: dict | None = None):
     """검사 문서에 상세 영상처리 및 변경 이력(#17) 누적 기록"""
+    require_permission(
+        _resolve_user(user),
+        ["검토 담당자"],
+        "영상처리 이력 기록 권한이 없습니다. (검토 담당자 전용)",
+    )
+
     db = get_db()
     doc_ref = db.collection("cases").document(case_id)
     snap = doc_ref.get()
@@ -108,8 +142,14 @@ def record_processing_history(case_id: str, history_item: dict):
     return history
 
 
-def get_processing_history(case_id: str) -> list[dict]:
+def get_processing_history(case_id: str, user: dict | None = None) -> list[dict]:
     """특정 검사의 영상처리 이력 조회 (최신순 정렬)"""
+    require_permission(
+        _resolve_user(user),
+        ["등록 담당자", "검토 담당자"],
+        "영상처리 이력 조회 권한이 없습니다.",
+    )
+
     db = get_db()
     doc_ref = db.collection("cases").document(case_id)
     snap = doc_ref.get()
@@ -125,15 +165,22 @@ def get_cases(
     status_filter: str = "전체",
     patient_filter: str = "전체",
     reviewer_email: str | None = None,
+    user: dict | None = None,
 ) -> list[dict]:
     """케이스 목록 조회 및 환자/검색/상태 필터링"""
+    require_permission(
+        _resolve_user(user),
+        ["등록 담당자", "검토 담당자"],
+        "검사 목록 조회 권한이 없습니다.",
+    )
+
     db = get_db()
     query = db.collection("cases")
 
     # 검토 담당자에게 배정된 검사만 조회
     if reviewer_email is not None:
         query = query.where(
-            filter=firestore.FieldFilter("assigned_reviewer", "==", reviewer_email.strip())
+            filter=firestore.FieldFilter("assigned_reviewer", "==", reviewer_email.strip().lower())
         )
 
     docs = query.stream()
@@ -188,13 +235,18 @@ def filter_cases(
 
 
 def assign_case_reviewer(case_id: str, reviewer_email: str, user: dict):
-    """검토 담당자 배정 (등록 담당자 또는 검토 담당자 권한 확인)"""
-    if user.get("role") not in ("등록 담당자", "검토 담당자"):
-        raise PermissionError("검토 담당자 배정 권한이 없습니다.")
+    """검토 담당자 배정 (등록 담당자 또는 검토 담당자 권한 및 실제 검토 담당자 계정 확인)"""
+    require_permission(
+        user,
+        ["등록 담당자", "검토 담당자"],
+        "검토 담당자 배정 권한이 없습니다.",
+    )
 
-    clean_reviewer = (reviewer_email or "").strip()
+    clean_reviewer = (reviewer_email or "").strip().lower()
     if not clean_reviewer:
-        raise ValueError("배정할 검토 담당자 이메일 또는 이름을 입력하세요.")
+        raise ValueError("배정할 검토 담당자 이메일을 입력하세요.")
+    if not is_valid_reviewer(clean_reviewer):
+        raise ValueError(f"등록된 검토 담당자 계정이 아닙니다: {clean_reviewer}")
 
     db = get_db()
     doc_ref = db.collection("cases").document(case_id)
@@ -214,8 +266,11 @@ def assign_case_reviewer(case_id: str, reviewer_email: str, user: dict):
 
 def update_case_review(case_id: str, new_status: str, memo: str, user: dict):
     """검토 상태 변경 및 판독 메모 저장 (검토 담당자 권한 및 상태 전이 규칙 검증)"""
-    if user.get("role") != "검토 담당자":
-        raise PermissionError("검토 상태 변경 및 메모 작성 권한이 없습니다. (검토 담당자 전용)")
+    require_permission(
+        user,
+        ["검토 담당자"],
+        "검토 상태 변경 및 메모 작성 권한이 없습니다. (검토 담당자 전용)",
+    )
 
     db = get_db()
     doc_ref = db.collection("cases").document(case_id)
@@ -234,17 +289,24 @@ def update_case_review(case_id: str, new_status: str, memo: str, user: dict):
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     })
 
-    if memo.strip():
+    clean_memo = (memo or "").strip()
+    if clean_memo:
         db.collection("cases").document(case_id).collection("reviews").add({
-            "memo": memo,
+            "memo": clean_memo,
             "author": user["email"],
             "status_at_time": new_status,
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         })
 
 
-def get_case_reviews(case_id: str) -> list[dict]:
+def get_case_reviews(case_id: str, user: dict | None = None) -> list[dict]:
     """특정 케이스의 검토 메모 및 이력 조회"""
+    require_permission(
+        _resolve_user(user),
+        ["등록 담당자", "검토 담당자"],
+        "검토 이력 조회 권한이 없습니다.",
+    )
+
     db = get_db()
     docs = (
         db.collection("cases")
