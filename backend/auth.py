@@ -1,3 +1,5 @@
+import firebase_admin
+from firebase_admin import auth as fb_auth
 import requests
 import streamlit as st
 
@@ -27,6 +29,38 @@ def get_reviewers() -> list[str]:
 def is_valid_reviewer(email: str) -> bool:
     """실제 등록된 검토 담당자 계정인지 확인"""
     return get_user_role(email) == "검토 담당자"
+
+
+def verify_reviewer_account(email: str) -> str:
+    """배정 대상의 PACS 검토 담당자 역할 및 실제 Firebase Auth 계정 존재 여부 검증 (#16)"""
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        raise ValueError("배정할 검토 담당자 이메일을 입력하세요.")
+
+    role = get_user_role(clean_email)
+    if role == "등록 담당자":
+        raise ValueError(f"등록 담당자 계정에는 검토 업무를 배정할 수 없습니다: {clean_email}")
+    if role != "검토 담당자":
+        raise ValueError(f"등록된 검토 담당자 계정이 아닙니다: {clean_email}")
+
+    if not firebase_admin._apps:
+        raise RuntimeError("Firebase Admin SDK가 초기화되지 않았습니다.")
+
+    try:
+        fb_user = fb_auth.get_user_by_email(clean_email)
+        if getattr(fb_user, "disabled", False):
+            raise ValueError(f"비활성화된 검토 담당자 계정입니다: {clean_email}")
+    except fb_auth.UserNotFoundError as e:
+        raise ValueError(f"Firebase에 존재하지 않는 계정입니다: {clean_email}") from e
+    except ValueError:
+        raise
+    except Exception as e:
+        # 서비스 계정에 Firebase Auth 조회 권한이 없는 환경에서는 ROLE_MAP 검증 결과로 폴백
+        if "INSUFFICIENT_PERMISSION" in str(e) or type(e).__name__ == "InsufficientPermissionError":
+            return clean_email
+        raise RuntimeError(f"Firebase 계정 확인 중 오류가 발생했습니다: {e}") from e
+
+    return clean_email
 
 
 def login_with_email(email: str, password: str) -> dict:
