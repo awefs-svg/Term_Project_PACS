@@ -900,7 +900,7 @@ def show_review(user):
                 # #17 영상처리 및 변경 이력 조회 / 재현
                 if st.session_state.selected_case is not None:
                     st.divider()
-                    st.markdown("**영상처리 및 AI 분석 이력 (#17)**")
+                    st.markdown("**영상처리 및 AI 분석 이력**")
                     sel_cid = st.session_state.selected_case["case_id"]
                     try:
                         history_items = get_processing_history(sel_cid, user=user)
