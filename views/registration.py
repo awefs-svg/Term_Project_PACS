@@ -1,7 +1,6 @@
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
 import re
 import streamlit as st
 
@@ -15,51 +14,82 @@ from backend.firestore_db import (
     assign_case_reviewer,
 )
 from views.common import (
-    get_study_storage_dir,
+    cleanup_created_paths,
     decode_image,
+    get_study_storage_dir,
     show_metadata,
+    to_storage_posix,
 )
 
 
-# 다중 DICOM 영상 분류 및 저장
-def save_dicom_series(files, study_dir):
+# 다중 DICOM 영상 분류 및 저장 (실패 시 이번 작업에서 생성한 파일만 정리)
+def save_dicom_series(files, study_dir: Path):
     series_info = []
+    created_files: list[Path] = []
+    created_dirs: list[Path] = []
+
     with TemporaryDirectory() as temp_dir:
         paths = []
 
-        # 업로드한 영상을 임시 폴더에 저장
+        # 업로드한 영상을 임시 폴더에 저장 및 유효성 선검증
         for i, file in enumerate(files):
+            raw_bytes = file.getvalue()
+            if not raw_bytes:
+                raise ValueError(f"비어 있는 DICOM 파일입니다: {file.name}")
+            # 각 파일이 정상 DICOM인지 사전 확인
+            decode_image(raw_bytes, file.name)
             path = Path(temp_dir) / f"{i:04d}.dcm"
-            path.write_bytes(file.getvalue())
+            path.write_bytes(raw_bytes)
             paths.append(path)
 
         # CT 시리즈 분류 및 정렬
         grouped = group_series(paths)
         ordered_series = [(uid, sorted_series(series_paths)) for uid, series_paths in grouped.items()]
 
+        if not ordered_series:
+            raise ValueError("저장할 유효한 DICOM 시리즈가 없습니다.")
+
         # 동일한 검사에 속하는 영상인지 확인
         study_uids = {str(ds.StudyInstanceUID) for _, pairs in ordered_series for _, ds in pairs}
-
         if len(study_uids) != 1:
             raise ValueError("서로 다른 검사의 영상이 포함되어 있습니다.")
 
-        # 시리즈별 영상 저장
-        for series_number, (uid, pairs) in enumerate(ordered_series, start=1):
-            series_dir = study_dir / "series" / str(series_number)
-            series_dir.mkdir(parents=True, exist_ok=True)
-            slice_paths = []
-            for slice_number, (path, ds) in enumerate(pairs, start=1):
-                save_path = series_dir / f"{slice_number:04d}.dcm"
-                save_path.write_bytes(path.read_bytes())
-                slice_paths.append(save_path.as_posix())
-            series_info.append(
-                {
-                    "series_uid": uid,
-                    "slice_count": len(slice_paths),
-                    "slice_paths": slice_paths,
-                }
-            )
-        return series_info
+        # 시리즈별 원본 영상 저장
+        try:
+            series_root = study_dir / "series"
+            if not series_root.exists():
+                series_root.mkdir(parents=True, exist_ok=True)
+                created_dirs.append(series_root)
+
+            for series_number, (uid, pairs) in enumerate(ordered_series, start=1):
+                series_dir = series_root / str(series_number)
+                if not series_dir.exists():
+                    series_dir.mkdir(parents=True, exist_ok=True)
+                    created_dirs.append(series_dir)
+
+                slice_paths = []
+                for slice_number, (path, ds) in enumerate(pairs, start=1):
+                    save_path = series_dir / f"{slice_number:04d}.dcm"
+                    if save_path.exists():
+                        raise FileExistsError(
+                            f"기존 원본 영상과 경로가 충돌하여 덮어쓰기를 차단했습니다: {save_path.as_posix()}"
+                        )
+                    save_path.write_bytes(path.read_bytes())
+                    created_files.append(save_path)
+                    slice_paths.append(to_storage_posix(save_path))
+
+                series_info.append(
+                    {
+                        "series_uid": uid,
+                        "slice_count": len(slice_paths),
+                        "slice_paths": slice_paths,
+                    }
+                )
+        except Exception:
+            cleanup_created_paths(created_files, created_dirs)
+            raise
+
+    return series_info, created_files, created_dirs
 
 
 # 등록 담당자 전용 화면
@@ -135,33 +165,67 @@ def show_registration(user):
 
                         if user["role"] != "등록 담당자":
                             raise PermissionError("등록 권한이 없습니다.")
+
+                        # 중복 검사 ID 사전 차단 (기존 파일 및 DB 보호)
                         if get_db().collection("cases").document(clean_study).get().exists:
                             raise ValueError("이미 존재하는 검사 ID 입니다.")
-                        study_dir = get_study_storage_dir(clean_study)
+
+                        study_dir = get_study_storage_dir(clean_study, create=False)
+                        study_dir_created = not study_dir.exists()
+                        if study_dir_created:
+                            study_dir.mkdir(parents=True, exist_ok=True)
+
+                        created_files: list[Path] = []
+                        created_dirs: list[Path] = [study_dir] if study_dir_created else []
                         series_info = []
 
-                        # DICOM 시리즈 저장
-                        if is_dicom:
-                            series_info = save_dicom_series(files, study_dir)
-                            image_path = series_info[0]["slice_paths"][0]
+                        try:
+                            # 1) 원본 영상 파일 저장
+                            if is_dicom:
+                                series_info, dcm_files, dcm_dirs = save_dicom_series(files, study_dir)
+                                created_files.extend(dcm_files)
+                                created_dirs.extend(dcm_dirs)
+                                image_path = series_info[0]["slice_paths"][0]
+                            else:
+                                file = files[0]
+                                safe_name = Path(file.name).name
+                                save_path = study_dir / safe_name
+                                if save_path.exists():
+                                    raise FileExistsError(
+                                        f"기존 원본 영상이 이미 존재하여 덮어쓰기를 차단했습니다: {save_path.as_posix()}"
+                                    )
+                                save_path.write_bytes(file.getvalue())
+                                created_files.append(save_path)
+                                image_path = to_storage_posix(save_path)
+                        except Exception:
+                            cleanup_created_paths(created_files, created_dirs)
+                            raise
 
-                        # 일반 이미지 저장
-                        else:
-                            file = files[0]
-                            save_path = study_dir / Path(file.name).name
-                            save_path.write_bytes(file.getvalue())
-                            image_path = save_path.as_posix()
-                        # Firestore 검사 정보 저장
-                        create_case(
-                            case_id=clean_study,
-                            exam_type=clean_exam,
-                            image_path=image_path,
-                            user=user,
-                            patient_id=clean_patient,
-                            registered_date=reg_date_str,
-                            storage_dir=study_dir.as_posix(),
-                            series=series_info,
-                        )
+                        # 2) Firestore 검사 정보 등록 (실패 시 실제 DB 등록 여부 확인 후 파일 정리)
+                        try:
+                            create_case(
+                                case_id=clean_study,
+                                exam_type=clean_exam,
+                                image_path=image_path,
+                                user=user,
+                                patient_id=clean_patient,
+                                registered_date=reg_date_str,
+                                storage_dir=to_storage_posix(study_dir),
+                                series=series_info,
+                            )
+                        except Exception:
+                            should_cleanup = True
+                            try:
+                                if get_db().collection("cases").document(clean_study).get().exists:
+                                    should_cleanup = False
+                            except Exception:
+                                # DB 상태 확인 자체가 실패하면 이미 등록되었을 가능성을 고려해 안전하게 미삭제 유지하거나
+                                # 명백한 로컬 검증 오류(ValueError/PermissionError)만 정리
+                                should_cleanup = False
+                            if should_cleanup:
+                                cleanup_created_paths(created_files, created_dirs)
+                            raise
+
                         st.success("환자 및 검사 영상 등록 완료")
                         st.rerun()
                 except Exception as e:
