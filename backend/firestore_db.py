@@ -86,6 +86,7 @@ def create_case(
         "series": series or [],
         "processed_images": [],
         "processing_history": [],
+        "ai_results": [],
         "status": "접수",  # 접수 -> 검토 중 -> 완료
         "uploader": user["email"],
         "reviewer": None,
@@ -141,6 +142,73 @@ def record_processing_history(case_id: str, history_item: dict, user: dict | Non
     })
     return history
 
+def record_processing_result_and_history(
+    case_id: str,
+    result_info: dict,
+    history_item: dict,
+    user: dict | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """영상처리 결과와 변경 이력을 단일 Firestore 업데이트로 동시 기록 (#15, #17)"""
+    require_permission(
+        _resolve_user(user),
+        ["검토 담당자"],
+        "영상처리 결과 및 이력 저장 권한이 없습니다. (검토 담당자 전용)",
+    )
+
+    db = get_db()
+    doc_ref = db.collection("cases").document(case_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        raise ValueError("존재하지 않는 케이스입니다.")
+
+    data = snap.to_dict() or {}
+    existing_results = list(data.get("processed_images") or [])
+    existing_history = list(data.get("processing_history") or [])
+    existing_results.append(result_info)
+    existing_history.append(history_item)
+
+    doc_ref.update({
+        "processed_images": existing_results,
+        "processing_history": existing_history,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    return existing_results, existing_history
+
+
+def record_ai_analysis_result(
+    case_id: str,
+    ai_result_info: dict,
+    history_item: dict | None = None,
+    user: dict | None = None,
+) -> list[dict]:
+    """#13 AI 분석 결과(마스크·Overlay 경로 및 메타데이터)를 Firestore에 기록 (#15)"""
+    require_permission(
+        _resolve_user(user),
+        ["검토 담당자"],
+        "AI 분석 결과 저장 권한이 없습니다. (검토 담당자 전용)",
+    )
+
+    db = get_db()
+    doc_ref = db.collection("cases").document(case_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        raise ValueError("존재하지 않는 케이스입니다.")
+
+    data = snap.to_dict() or {}
+    existing_ai = list(data.get("ai_results") or [])
+    existing_ai.append(ai_result_info)
+
+    update_payload = {
+        "ai_results": existing_ai,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    if history_item is not None:
+        existing_history = list(data.get("processing_history") or [])
+        existing_history.append(history_item)
+        update_payload["processing_history"] = existing_history
+
+    doc_ref.update(update_payload)
+    return existing_ai
 
 def get_processing_history(case_id: str, user: dict | None = None) -> list[dict]:
     """특정 검사의 영상처리 이력 조회 (최신순 정렬)"""
@@ -196,6 +264,7 @@ def get_cases(
         item.setdefault("series", [])
         item.setdefault("processed_images", [])
         item.setdefault("processing_history", [])
+        item.setdefault("ai_results", [])
         item.setdefault("assigned_reviewer", None)
 
         results.append(item)
