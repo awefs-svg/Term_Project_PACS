@@ -128,11 +128,20 @@ def select_viewer(viewer_key):
 # 영상처리 알고리즘 적용
 def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarray:
     if algo == "CLAHE":
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        grid = int(params["tile_grid"])
+        try:
+            clip_limit = float(params["clip_limit"])
+            grid = int(params["tile_grid"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError("CLAHE Clip Limit과 Tile Grid Size 값이 올바르지 않습니다.") from e
 
+        if clip_limit < 0.5 or clip_limit > 8.0:
+            raise ValueError("Clip Limit은 0.5~8.0 범위여야 합니다.")
+        if grid < 2 or grid > 16:
+            raise ValueError("Tile Grid Size는 2~16 범위여야 합니다.")
+
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         clahe = cv2.createCLAHE(
-            clipLimit=float(params["clip_limit"]),
+            clipLimit=clip_limit,
             tileGridSize=(grid, grid),
         )
         enhanced = clahe.apply(gray)
@@ -773,16 +782,19 @@ def show_review(user):
 
                 roi_stats = {
                     "mean": round(float(np.mean(roi_gray)), 2),
+                    "var": round(float(np.var(roi_gray)), 2),
                     "std": round(float(np.std(roi_gray)), 2),
                     "min": int(np.min(roi_gray)),
                     "max": int(np.max(roi_gray)),
                 }
 
-                m1, m2, m3, m4 = st.columns(4)
+                m1, m2, m3, m4, m5 = st.columns(5)
                 m1.metric("평균 밝기", f"{roi_stats['mean']:.1f}")
-                m2.metric("표준 편차", f"{roi_stats['std']:.1f}")
-                m3.metric("최솟값", f"{roi_stats['min']}")
-                m4.metric("최댓값", f"{roi_stats['max']}")
+                m2.metric("분산", f"{roi_stats['var']:.1f}")
+                m3.metric("표준 편차", f"{roi_stats['std']:.1f}")
+                m4.metric("최솟값", f"{roi_stats['min']}")
+                m5.metric("최댓값", f"{roi_stats['max']}")
+
 # #11 Canny 경계 픽셀 정량 분석 (ROI 내부 경계 픽셀 수 및 비율)
                 if algo == "Canny" and processed_bgr is not None:
                     canny_roi_gray = cv2.cvtColor(
@@ -813,8 +825,9 @@ def show_review(user):
                     st.caption("ROI 픽셀 밝기 히스토그램 (0~255, 32구간)")
                     counts, _ = np.histogram(roi_gray, bins=32, range=(0, 256))
                     st.bar_chart(counts)
-                st.caption("현재 ROI 분석은 HU가 아닌 화면 표시용 픽셀 밝기를 기준으로 합니다.")
-
+                st.caption(
+                    "현재 ROI 통계는 CT 원본 HU 값이 아닌 화면 표시·영상처리 결과의 8비트 픽셀 밝기(0~255)를 기준으로 합니다."
+                )
                 # #15 & #17 영상처리 결과 저장 및 처리 이력 기록
                 if st.session_state.selected_case is not None:
                     sel_case = st.session_state.selected_case
