@@ -8,6 +8,9 @@ import streamlit as st
 
 from imaging.interactive_viewer import show_interactive_viewer
 
+from imaging.drag_drop import ( encode_thumbnail, 
+                               show_draggable_thumbnails, show_drop_target, )
+
 from backend.firestore_db import (
     assign_case_reviewer,
     get_case_reviews,
@@ -60,6 +63,29 @@ def extract_slice_number(metadata: dict | None) -> str:
             return str(inst)
     return "N/A"
 
+# 영상 파일 조회 및 유효성 검증
+def load_image_file(file_path):
+    if not file_path:
+        raise ValueError("영상 파일 경로가 없습니다.")
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError("영상 파일을 찾을 수 없습니다.")
+    raw = path.read_bytes()
+
+    # 영상 디코딩 가능 여부 확인
+    decode_image(raw, path.name)
+    return {"raw":raw, "filename": path.name, "selected_path":path.as_posix(), }
+
+# 의료영상 썸네일 생성
+@st.cache_data(max_entries=128, show_spinner=False)
+def create_thumbnail(raw, filename):
+    image, channels, metadata = decode_image(raw,filename)
+    h, w = image.shape[:2]
+    scale = 120 / max(h,w)
+
+    thumbnail = cv2.resize(image,(max(1, int(w*scale)), max(1, int(h * scale))),
+                           interpolation=cv2.INTER_AREA,)
+    return thumbnail, channels
 
 # CT 시리즈 선택 및 슬라이스 탐색
 def select_ct_slice(image_data, viewer_key):
@@ -106,12 +132,10 @@ def select_ct_slice(image_data, viewer_key):
         return image_data
 
     # 새로운 영상 파일 읽기
-    raw = path.read_bytes()
+    slice_data = load_image_file(selected_path)
     return {
         **image_data,
-        "raw": raw,
-        "filename": path.name,
-        "selected_path": selected_path,
+        **slice_data,
     }
 
 
@@ -168,6 +192,59 @@ def reset_review_state():
     st.session_state.active_viewer = "current"
     st.session_state.viewer_mode = "none"
 
+# 선택한 CT 시리즈를 뷰어에 표시
+def open_series(case, series_index, viewer_key, slice_index = None):
+    cid = case["case_id"]
+    pid = case["patient_id"]
+    series_list =  case["series"]
+    slice_paths = series_list[series_index]["slice_paths"]
+
+    # 시리즈 내부 영상 확인
+    if not slice_paths:
+        raise ValueError("선택한 시리즈에 영상이 없습니다.")
+    # 슬라이스가 지정되지 않으면 중앙 영상 선택
+    if slice_index is None:
+        slice_index = len(slice_paths) // 2
+    # 슬라이스 범위 확인
+    if not 0 <= slice_index < len(slice_paths):
+        raise ValueError("잘못된 슬라이스 번호입니다.")
+    image_data = load_image_file(slice_paths[slice_index])
+
+    # 서로 다른 환자의 영상 비교 제한
+    if viewer_key == "previous":
+        current_image = st.session_state.current_image
+        if current_image is not None:
+            if current_image.get("patient_id") != pid:
+                raise ValueError("동일 환자의 검사 영상만 비교할 수 있습니다.")
+    else:
+        previous_image = st.session_state.previous_image
+        if previous_image is not None:
+            if previous_image.get("patient_id") != pid:
+                st.session_state.previous_image = None                        
+                st.session_state.previous_zoom = 1.0
+        st.session_state.selected_case = case
+        st.session_state.replay_state = None
+
+    # 선택한 영상 저장
+    st.session_state[f"{viewer_key}_image"] = {
+        **image_data, "case_id":cid,
+        "patient_id": pid, "series":series_list,
+    }
+    # 시리즈 및 슬라이스 선택 상태 저장
+    key = f"{viewer_key}_{cid}"
+    st.session_state[f"{key}_series"] = series_index
+    st.session_state[f"{key}_slice_{series_index}"] = slice_index + 1
+    st.session_state[f"{viewer_key}_zoom"] = 1.0
+    st.session_state.active_viewer = viewer_key
+    st.session_state.viewer_mode = "none"
+
+# 시리즈 선택 버튼 콜백
+def select_series(case, series_index, viewer_key, slice_index = None):
+    try:
+        open_series(case,series_index, viewer_key, slice_index)
+        st.session_state.series_error = None
+    except Exception as e:
+        st.session_state.series_error = str(e)
 
 # 검토 담당자 전용 화면
 def show_review(user):
@@ -175,6 +252,10 @@ def show_review(user):
         st.error("검토 권한이 없습니다.")
         return
     st.subheader("의료영상 조회 및 검토")
+
+    # 시리즈 조회 오류 표시
+    if st.session_state.get("series_error"):
+        st.warning(st.session_state.pop("series_error"))
 
     # 상단 : 영상 조회 도구
     st.subheader("영상 조회")
@@ -293,7 +374,7 @@ def show_review(user):
                     type="primary" if st.session_state.active_viewer == "current" else "secondary",
                     width="stretch",
                 )
-
+                current_drop = show_drop_target("current")
                 if st.session_state.current_image is None:
                     st.info("영상 없음")
                 else:
@@ -324,7 +405,13 @@ def show_review(user):
 
                         show_metadata(metadata)
                     except Exception as e:
+                        st.session_state.current_image = None
+                        st.session_state.selected_case = None
+                        st.session_state.replay_state = None
+                        st.session_state.current_zoom = 1.0
+                        current_decoded = None
                         st.error(f"영상 표시 오류: {e}")
+
                     if st.button("현재 영상 닫기"):
                         st.session_state.current_image = None
                         st.session_state.current_zoom = 1.0
@@ -345,6 +432,7 @@ def show_review(user):
                     type="primary" if st.session_state.active_viewer == "previous" else "secondary",
                     width="stretch",
                 )
+                previous_drop = show_drop_target("previous")
 
                 if st.session_state.previous_image is None:
                     st.info("영상 없음")
@@ -373,6 +461,8 @@ def show_review(user):
                         )
                         show_metadata(metadata)
                     except Exception as e:
+                        st.session_state.previous_image = None
+                        st.session_state.previous_zoom = 1.0
                         st.error(f"영상 표시 오류: {e}")
                     if st.button("과거 영상 닫기"):
                         st.session_state.previous_image = None
@@ -440,7 +530,17 @@ def show_review(user):
             else:
                 st.info("검색 조건에 맞는 검사가 없습니다.")
         else:
-            for idx, case in enumerate(cases):
+            # 조회 가능한 검사 목록
+            case_options = {case["case_id"]:case for case in cases}
+            # 워크리스트에서 검사 선택
+            selected_case_id = st.selectbox(
+                "검사 선택", options=list(case_options.keys()),
+                format_func=lambda cid:(f"{case_options[cid]['patient_id']} | {cid}"),
+                key="worklist_selected_case",
+            )
+            # 선택한 검사만 표시
+            selected_cases = [case_options[selected_case_id]]
+            for idx, case in enumerate(selected_cases):
                 cid = case.get("case_id", f"CASE-{idx}")
                 pid = case.get("patient_id", "PAT-UNKNOWN")
                 sid = case.get("study_id", cid)
@@ -456,36 +556,70 @@ def show_review(user):
                     st.caption(f"검토 담당자: {assigned_rev}")
                     st.caption(f"저장된 처리 결과: {len(proc_list)}건")
 
-                    c1, c2 = st.columns(2)
+                    # CT 시리즈 및 슬라이스 썸네일
+                    series_list = case.get("series") or []
+                    if series_list:
+                        st.caption(f"CT 시리즈: {len(series_list)}개")
+                        series_items=[]
+                        # 시리즈별 대표 영상 생성
+                        for s_idx, series_item in enumerate(series_list):
+                            slice_paths = series_item.get("slice_paths") or []
+                            if not slice_paths:
+                                continue
+                            try:
+                                middle_index = len(slice_paths) // 2
+                                path = Path(slice_paths[middle_index])
+                                thumbnail, channels = create_thumbnail(path.read_bytes(), path.name,)
+                                series_items.append({"image":encode_thumbnail(thumbnail),
+                                                     "label":f"Series {s_idx + 1}({len(slice_paths)}장)",
+                                                     "payload":{"case_id" : cid, "series_index":s_idx, "slice_index":middle_index,},})
+                            except Exception as e:
+                                st.caption(f"미리보기 생성 실패: {e}")
+                        # 대표 영상 가로 배치
+                        result = show_draggable_thumbnails(series_items,key=f"series_thumbnails_{cid}",)
+                        # 선택된 시리즈 저장
+                        series_key = f"thumbnail_series_{cid}"
+                        if series_key not in st.session_state:
+                            st.session_state[series_key] = 0
+                        if result.selected:
+                            st.session_state[series_key] = (result.selected["series_index"])
+                        selected_series = st.session_state[series_key]
+                        st.caption(f"Series {selected_series + 1} 개별 영상")
 
-                    if c1.button("현재 영상 열기", key=f"cur_{cid}_{idx}", width="stretch"):
-                        img_path = Path(case["image_path"])
-                        if img_path.exists():
-                            st.session_state.current_image = {
-                                "raw": img_path.read_bytes(),
-                                "filename": img_path.name,
-                                "case_id": cid,
-                                "series": case.get("series") or [],
-                            }
-                            st.session_state.selected_case = case
-                            st.session_state.replay_state = None
-                            st.session_state.current_zoom = 1.0
-                            st.rerun()
-                        else:
-                            st.error("원본 이미지 파일을 찾을 수 없습니다.")
-                    if c2.button("과거 영상 열기", key=f"prev_{cid}_{idx}", width="content"):
-                        img_path = Path(case["image_path"])
-                        if img_path.exists():
-                            st.session_state.previous_image = {
-                                "raw": img_path.read_bytes(),
-                                "filename": img_path.name,
-                                "case_id": cid,
-                                "series": case.get("series") or [],
-                            }
-                            st.session_state.previous_zoom = 1.0
-                            st.rerun()
-                        else:
-                            st.error("원본 이미지 파일을 찾을 수 없습니다.")
+                        # 선택한 시리즈의 슬라이스 목록
+                        slice_paths = series_list[selected_series].get("slice_paths") or []
+                        slice_items = []
+                        for slice_idx, file_path in enumerate(slice_paths):
+                            try:
+                                path = Path(file_path)
+                                thumbnail, channels = create_thumbnail(path.read_bytes(), path.name,)
+                                slice_items.append({
+                                    "image": encode_thumbnail(thumbnail),
+                                    "label": f"Slice {slice_idx + 1}",
+                                    "payload": {
+                                        "case_id": cid,
+                                        "series_index": selected_series,
+                                        "slice_index": slice_idx, },
+                                })
+                            except Exception as e:
+                                st.caption(f"슬라이스 생성 실패: {e}")
+                        # 개별 슬라이스 가로 배치
+                        show_draggable_thumbnails( slice_items,
+                            key=f"slice_thumbnails_{cid}_{selected_series}",)
+                    # 일반 단일 영상
+                    else:
+                        try:
+                            path = Path(case.get("image_path"))
+                            thumbnail, channels = create_thumbnail( path.read_bytes(), path.name, )
+                            show_draggable_thumbnails([{
+                                "image":encode_thumbnail(thumbnail),
+                                "label": "단일 영상",
+                                "payload":{"case_id" : cid,
+                                           "series_index": None,
+                                           "slice_index": None,},
+                            }], key=f"single_thumbnail_{cid}",)
+                        except Exception as e:
+                            st.caption(f"미리보기 생성 실패 :{e}")
 
                     if proc_list:
                         with st.expander(f"저장된 처리 결과 보기 ({len(proc_list)}건)", expanded=False):
@@ -495,18 +629,33 @@ def show_review(user):
                                 p_saved_at = p_item.get("saved_at", "")
                                 pc1, pc2 = st.columns([2.5, 1])
                                 pc1.caption(f"`{p_algo}` · `{p_saved_at}` · `{p_path.as_posix()}`")
-                                if p_path.exists() and pc2.button(
-                                    "뷰어 열기", key=f"open_proc_{cid}_{idx}_{p_idx}"
-                                ):
-                                    st.session_state.current_image = {
-                                        "raw": p_path.read_bytes(),
-                                        "filename": p_path.name,
-                                    }
-                                    st.session_state.selected_case = case
-                                    st.session_state.replay_state = None
-                                    st.session_state.current_zoom = 1.0
-                                    st.rerun()
+                                
+                                if pc2.button("뷰어 열기", key=f"open_proc_{cid}_{idx}_{p_idx}"):
+                                    try:
+                                        image_data = load_image_file(p_item.get("path"))
 
+                                        # 다른 환자의 처리 결과를 열면 과거 영상 초기화
+                                        previous_image = st.session_state.previous_image
+                                        if previous_image is not None:
+                                            if previous_image.get("patient_id") != pid:
+                                                st.session_state.previous_image = None
+                                                st.session_state.previous_zoom = 1.0
+                                        st.session_state.current_image = {
+                                            **image_data,
+                                            "case_id":cid,
+                                            "patient_id": pid,
+                                        }
+                                        st.session_state.selected_case = case
+                                        st.session_state.replay_state = None
+                                        st.session_state.current_zoom = 1.0
+                                        st.rerun()
+                                    except Exception as e:
+                                        st.session_state.current_image = None
+                                        st.session_state.selected_case = None
+                                        st.session_state.replay_state = None
+                                        st.session_state.current_zoom = 1.0
+                                        current_decoded = None
+                                        st.error(f"처리 결과 조회 실패: {e}")
         st.divider()
 
     # 왼쪽 하단 : 영상처리 및 ROI 분석
@@ -785,20 +934,18 @@ def show_review(user):
                                         "처리 결과 보기", key=f"hist_view_{sel_cid}_{r_id}_{h_idx}"
                                     )
                                 ):
-                                    cur_case_id = (st.session_state.selected_case or {}).get(
-                                        "case_id", sel_cid
-                                    )
-                                    cur_series = (st.session_state.selected_case or {}).get(
-                                        "series"
-                                    ) or []
-                                    st.session_state.current_image = {
-                                        "raw": out_file.read_bytes(),
-                                        "filename": out_file.name,
-                                        "case_id": cur_case_id,
-                                        "series": cur_series,
-                                    }
-                                    st.session_state.current_zoom = 1.0
-                                    st.rerun()
+                                    try:
+                                        image_data = load_image_file(h_out)
+                                        st.session_state.current_image = {
+                                            **image_data,
+                                            "case_id": sel_cid,
+                                            "patient_id": st.session_state.selected_case["patient_id"],
+                                        }
+                                        st.session_state.replay_state = None
+                                        st.session_state.current_zoom = 1.0
+                                        st.rerun()
+                                    except Exception as e:
+                                        st.error(f"처리 결과 조회 실패: {e}")
                                 if b_col2.button(
                                     "설정 재현", key=f"hist_replay_{sel_cid}_{r_id}_{h_idx}"
                                 ):
