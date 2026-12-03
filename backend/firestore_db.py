@@ -1,10 +1,23 @@
 from datetime import datetime
 import re
+import uuid
 import firebase_admin
 from firebase_admin import credentials, firestore
 import streamlit as st
 
-from backend.auth import is_valid_reviewer, require_permission
+from backend.auth import require_permission, verify_reviewer_account
+
+VALID_STATUSES = ("접수", "검토 중", "완료")
+ALLOWED_STATUS_TRANSITIONS = {
+    "접수": ["접수", "검토 중"],
+    "검토 중": ["검토 중", "완료"],
+    "완료": ["완료", "검토 중"],
+}
+
+
+def get_allowed_next_statuses(current_status: str) -> list[str]:
+    """현재 검사 상태에서 허용되는 다음 상태 목록 반환 (#16)"""
+    return list(ALLOWED_STATUS_TRANSITIONS.get(current_status or "접수", ["접수", "검토 중"]))
 
 
 def _resolve_user(user: dict | None = None) -> dict | None:
@@ -12,6 +25,23 @@ def _resolve_user(user: dict | None = None) -> dict | None:
     if user is not None:
         return user
     return st.session_state.get("user")
+
+
+def _normalize_case_doc(doc_id: str, data: dict) -> dict:
+    item = dict(data or {})
+    item.setdefault("case_id", doc_id)
+    item.setdefault("study_id", item.get("case_id", doc_id))
+    item.setdefault("patient_id", "PAT-UNKNOWN")
+    item.setdefault("registered_date", str(item.get("created_at", ""))[:10])
+    item.setdefault("storage_dir", f"data/images/{item['study_id']}")
+    item.setdefault("series", [])
+    item.setdefault("processed_images", [])
+    item.setdefault("processing_history", [])
+    item.setdefault("ai_results", [])
+    item.setdefault("assignment_history", [])
+    item.setdefault("assigned_reviewer", None)
+    item.setdefault("status", "접수")
+    return item
 
 
 def get_db():
@@ -31,6 +61,47 @@ def get_db():
         raise
     except Exception as e:
         raise RuntimeError(f"Firestore 연결 및 초기화에 실패했습니다: {e}") from e
+
+
+def verify_case_access(
+    case_id: str,
+    user: dict | None = None,
+    require_assigned_reviewer: bool = False,
+) -> tuple:
+    """검사별 공통 백엔드 접근 권한 검증 (#3, #16, #17)"""
+    resolved_user = _resolve_user(user)
+    require_permission(
+        resolved_user,
+        ["등록 담당자", "검토 담당자"],
+        "검사 접근 권한이 없습니다.",
+    )
+
+    db = get_db()
+    doc_ref = db.collection("cases").document(case_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        raise ValueError("존재하지 않는 케이스입니다.")
+
+    data = _normalize_case_doc(snap.id, snap.to_dict() or {})
+    role = resolved_user["role"]
+    user_email = (resolved_user.get("email") or "").strip().lower()
+    assigned = (data.get("assigned_reviewer") or "").strip().lower()
+
+    if role == "검토 담당자":
+        if not assigned or assigned != user_email:
+            raise PermissionError(
+                "해당 검사에 대한 접근 권한이 없습니다. (배정된 검토 담당자만 접근 가능)"
+            )
+    elif require_assigned_reviewer:
+        raise PermissionError("해당 작업은 배정된 검토 담당자만 수행할 수 있습니다.")
+
+    return doc_ref, data
+
+
+def get_case_by_id(case_id: str, user: dict | None = None) -> dict:
+    """단일 검사 최신 정보 조회 (접근 권한 검증 포함)"""
+    _, data = verify_case_access(case_id, user=user, require_assigned_reviewer=False)
+    return data
 
 
 def create_case(
@@ -87,8 +158,9 @@ def create_case(
         "processed_images": [],
         "processing_history": [],
         "ai_results": [],
-        "status": "접수",  # 접수 -> 검토 중 -> 완료
-        "uploader": user["email"],
+        "assignment_history": [],
+        "status": "접수",
+        "uploader": user["email"].strip().lower(),
         "reviewer": None,
         "assigned_reviewer": None,
         "created_at": now_str,
@@ -97,19 +169,7 @@ def create_case(
 
 def record_processed_image(case_id: str, result_info: dict, user: dict | None = None):
     """검사 문서에 저장된 영상처리 결과 메타데이터를 누적 기록"""
-    require_permission(
-        _resolve_user(user),
-        ["검토 담당자"],
-        "영상처리 결과 저장 권한이 없습니다. (검토 담당자 전용)",
-    )
-
-    db = get_db()
-    doc_ref = db.collection("cases").document(case_id)
-    snap = doc_ref.get()
-    if not snap.exists:
-        raise ValueError("존재하지 않는 케이스입니다.")
-
-    data = snap.to_dict() or {}
+    doc_ref, data = verify_case_access(case_id, user=user, require_assigned_reviewer=True)
     existing = list(data.get("processed_images") or [])
     existing.append(result_info)
     doc_ref.update({
@@ -121,26 +181,17 @@ def record_processed_image(case_id: str, result_info: dict, user: dict | None = 
 
 def record_processing_history(case_id: str, history_item: dict, user: dict | None = None):
     """검사 문서에 상세 영상처리 및 변경 이력(#17) 누적 기록"""
-    require_permission(
-        _resolve_user(user),
-        ["검토 담당자"],
-        "영상처리 이력 기록 권한이 없습니다. (검토 담당자 전용)",
-    )
-
-    db = get_db()
-    doc_ref = db.collection("cases").document(case_id)
-    snap = doc_ref.get()
-    if not snap.exists:
-        raise ValueError("존재하지 않는 케이스입니다.")
-
-    data = snap.to_dict() or {}
+    doc_ref, data = verify_case_access(case_id, user=user, require_assigned_reviewer=True)
+    entry = dict(history_item)
+    entry.setdefault("history_type", "OpenCV")
     history = list(data.get("processing_history") or [])
-    history.append(history_item)
+    history.append(entry)
     doc_ref.update({
         "processing_history": history,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     })
     return history
+
 
 def record_processing_result_and_history(
     case_id: str,
@@ -149,23 +200,14 @@ def record_processing_result_and_history(
     user: dict | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """영상처리 결과와 변경 이력을 단일 Firestore 업데이트로 동시 기록 (#15, #17)"""
-    require_permission(
-        _resolve_user(user),
-        ["검토 담당자"],
-        "영상처리 결과 및 이력 저장 권한이 없습니다. (검토 담당자 전용)",
-    )
+    doc_ref, data = verify_case_access(case_id, user=user, require_assigned_reviewer=True)
+    entry = dict(history_item)
+    entry.setdefault("history_type", "OpenCV")
 
-    db = get_db()
-    doc_ref = db.collection("cases").document(case_id)
-    snap = doc_ref.get()
-    if not snap.exists:
-        raise ValueError("존재하지 않는 케이스입니다.")
-
-    data = snap.to_dict() or {}
     existing_results = list(data.get("processed_images") or [])
     existing_history = list(data.get("processing_history") or [])
     existing_results.append(result_info)
-    existing_history.append(history_item)
+    existing_history.append(entry)
 
     doc_ref.update({
         "processed_images": existing_results,
@@ -181,49 +223,67 @@ def record_ai_analysis_result(
     history_item: dict | None = None,
     user: dict | None = None,
 ) -> list[dict]:
-    """#13 AI 분석 결과(마스크·Overlay 경로 및 메타데이터)를 Firestore에 기록 (#15)"""
-    require_permission(
-        _resolve_user(user),
-        ["검토 담당자"],
-        "AI 분석 결과 저장 권한이 없습니다. (검토 담당자 전용)",
-    )
+    """#13 AI 모델 추론 결과 및 표준 분석 이력(#17)을 Firestore에 동시 기록"""
+    resolved_user = _resolve_user(user)
+    doc_ref, data = verify_case_access(case_id, user=resolved_user, require_assigned_reviewer=True)
 
-    db = get_db()
-    doc_ref = db.collection("cases").document(case_id)
-    snap = doc_ref.get()
-    if not snap.exists:
-        raise ValueError("존재하지 않는 케이스입니다.")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    run_id = ai_result_info.get("run_id") or f"AI-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    actor = (ai_result_info.get("actor") or resolved_user.get("email") or "").strip().lower()
 
-    data = snap.to_dict() or {}
-    existing_ai = list(data.get("ai_results") or [])
-    existing_ai.append(ai_result_info)
-
-    update_payload = {
-        "ai_results": existing_ai,
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    standardized_ai = {
+        "run_id": run_id,
+        "history_type": "AI",
+        "analysis_type": ai_result_info.get("analysis_type", "AI Segmentation"),
+        "case_id": case_id,
+        "study_id": ai_result_info.get("study_id") or data.get("study_id", case_id),
+        "patient_id": ai_result_info.get("patient_id") or data.get("patient_id", "PAT-UNKNOWN"),
+        "study_uid": ai_result_info.get("study_uid", "N/A"),
+        "series_uid": ai_result_info.get("series_uid", "N/A"),
+        "sop_instance_uid": ai_result_info.get("sop_instance_uid", "N/A"),
+        "slice_info": ai_result_info.get("slice_info", "N/A"),
+        "model": ai_result_info.get("model_name") or ai_result_info.get("model", "UnknownModel"),
+        "model_name": ai_result_info.get("model_name") or ai_result_info.get("model", "UnknownModel"),
+        "model_version": ai_result_info.get("model_version", "v1.0"),
+        "weights_id": ai_result_info.get("weights_id", "default"),
+        "preprocess_config": dict(ai_result_info.get("preprocess_config") or {}),
+        "inference_config": dict(ai_result_info.get("inference_config") or {}),
+        "mask_path": ai_result_info.get("mask_path", ""),
+        "overlay_path": ai_result_info.get("overlay_path", ""),
+        "quant_metrics": dict(ai_result_info.get("quant_metrics") or {}),
+        "actor": actor,
+        "saved_at": ai_result_info.get("executed_at") or ai_result_info.get("saved_at") or now_str,
+        "executed_at": ai_result_info.get("executed_at") or ai_result_info.get("saved_at") or now_str,
     }
-    if history_item is not None:
-        existing_history = list(data.get("processing_history") or [])
-        existing_history.append(history_item)
-        update_payload["processing_history"] = existing_history
 
-    doc_ref.update(update_payload)
+    existing_ai = list(data.get("ai_results") or [])
+    existing_ai.append(standardized_ai)
+
+    existing_history = list(data.get("processing_history") or [])
+    if history_item is not None:
+        h_entry = {**standardized_ai, **history_item, "history_type": "AI"}
+    else:
+        h_entry = dict(standardized_ai)
+    existing_history.append(h_entry)
+
+    doc_ref.update({
+        "ai_results": existing_ai,
+        "processing_history": existing_history,
+        "updated_at": now_str,
+    })
     return existing_ai
 
-def get_processing_history(case_id: str, user: dict | None = None) -> list[dict]:
-    """특정 검사의 영상처리 이력 조회 (최신순 정렬)"""
-    require_permission(
-        _resolve_user(user),
-        ["등록 담당자", "검토 담당자"],
-        "영상처리 이력 조회 권한이 없습니다.",
-    )
 
-    db = get_db()
-    doc_ref = db.collection("cases").document(case_id)
-    snap = doc_ref.get()
-    if not snap.exists:
-        return []
-    data = snap.to_dict() or {}
+def get_ai_analysis_history(case_id: str, user: dict | None = None) -> list[dict]:
+    """특정 검사의 AI 분석 이력 조회 (최신순, 접근 권한 검증 포함)"""
+    _, data = verify_case_access(case_id, user=user, require_assigned_reviewer=False)
+    ai_list = list(data.get("ai_results") or [])
+    return list(reversed(ai_list))
+
+
+def get_processing_history(case_id: str, user: dict | None = None) -> list[dict]:
+    """특정 검사의 영상처리 및 AI 분석 통합 이력 조회 (최신순, 접근 권한 검증 포함)"""
+    _, data = verify_case_access(case_id, user=user, require_assigned_reviewer=False)
     history = list(data.get("processing_history") or [])
     return list(reversed(history))
 
@@ -235,9 +295,10 @@ def get_cases(
     reviewer_email: str | None = None,
     user: dict | None = None,
 ) -> list[dict]:
-    """케이스 목록 조회 및 환자/검색/상태 필터링"""
+    """케이스 목록 조회 및 환자/검색/상태 필터링 (역할별 백엔드 조회 범위 강제)"""
+    resolved_user = _resolve_user(user)
     require_permission(
-        _resolve_user(user),
+        resolved_user,
         ["등록 담당자", "검토 담당자"],
         "검사 목록 조회 권한이 없습니다.",
     )
@@ -245,30 +306,19 @@ def get_cases(
     db = get_db()
     query = db.collection("cases")
 
-    # 검토 담당자에게 배정된 검사만 조회
-    if reviewer_email is not None:
+    # 검토 담당자는 백엔드에서도 반드시 본인 배정 검사만 조회
+    if resolved_user["role"] == "검토 담당자":
+        target_reviewer = (resolved_user.get("email") or "").strip().lower()
+        query = query.where(
+            filter=firestore.FieldFilter("assigned_reviewer", "==", target_reviewer)
+        )
+    elif reviewer_email is not None:
         query = query.where(
             filter=firestore.FieldFilter("assigned_reviewer", "==", reviewer_email.strip().lower())
         )
 
     docs = query.stream()
-    results = []
-
-    for doc in docs:
-        item = doc.to_dict()
-        item.setdefault("case_id", doc.id)
-        item.setdefault("study_id", item.get("case_id", doc.id))
-        item.setdefault("patient_id", "PAT-UNKNOWN")
-        item.setdefault("registered_date", str(item.get("created_at", ""))[:10])
-        item.setdefault("storage_dir", f"data/images/{item['study_id']}")
-        item.setdefault("series", [])
-        item.setdefault("processed_images", [])
-        item.setdefault("processing_history", [])
-        item.setdefault("ai_results", [])
-        item.setdefault("assigned_reviewer", None)
-
-        results.append(item)
-
+    results = [_normalize_case_doc(doc.id, doc.to_dict() or {}) for doc in docs]
     results.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
     return filter_cases(results, keyword, status_filter, patient_filter)
 
@@ -304,83 +354,122 @@ def filter_cases(
 
 
 def assign_case_reviewer(case_id: str, reviewer_email: str, user: dict):
-    """검토 담당자 배정 (등록 담당자 또는 검토 담당자 권한 및 실제 검토 담당자 계정 확인)"""
+    """검토 담당자 배정 및 인계 (Firebase 실계정·역할 검증 + Transaction 원자적 기록)"""
     require_permission(
         user,
         ["등록 담당자", "검토 담당자"],
         "검토 담당자 배정 권한이 없습니다.",
     )
 
-    clean_reviewer = (reviewer_email or "").strip().lower()
-    if not clean_reviewer:
-        raise ValueError("배정할 검토 담당자 이메일을 입력하세요.")
-    if not is_valid_reviewer(clean_reviewer):
-        raise ValueError(f"등록된 검토 담당자 계정이 아닙니다: {clean_reviewer}")
-
     db = get_db()
+    clean_reviewer = verify_reviewer_account(reviewer_email)
+    actor_email = (user.get("email") or "").strip().lower()
+    actor_role = user["role"]
     doc_ref = db.collection("cases").document(case_id)
-    snap = doc_ref.get()
-    if not snap.exists:
-        raise ValueError("존재하지 않는 케이스입니다.")
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    doc_ref.update({
-        "assigned_reviewer": clean_reviewer,
-        "assigned_by": user.get("email", ""),
-        "assigned_at": now_str,
-        "updated_at": now_str,
-    })
+    @firestore.transactional
+    def _assign_tx(transaction):
+        snap = doc_ref.get(transaction=transaction)
+        if not snap.exists:
+            raise ValueError("존재하지 않는 케이스입니다.")
+
+        data = snap.to_dict() or {}
+        prev_reviewer = (data.get("assigned_reviewer") or "").strip().lower() or None
+
+        # 검토 담당자는 본인에게 배정된 검사만 인계 가능
+        if actor_role == "검토 담당자" and prev_reviewer != actor_email:
+            raise PermissionError("자신에게 배정된 검사만 다른 검토 담당자에게 인계할 수 있습니다.")
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        assignment_history = list(data.get("assignment_history") or [])
+        assignment_history.append({
+            "previous_reviewer": prev_reviewer,
+            "new_reviewer": clean_reviewer,
+            "changed_by": actor_email,
+            "changed_at": now_str,
+        })
+
+        # 인계/재배정 시 기존 검사 상태(status)는 유지
+        transaction.update(doc_ref, {
+            "assigned_reviewer": clean_reviewer,
+            "assigned_by": actor_email,
+            "assigned_at": now_str,
+            "assignment_history": assignment_history,
+            "updated_at": now_str,
+        })
+
+    _assign_tx(db.transaction())
     return clean_reviewer
 
 
 def update_case_review(case_id: str, new_status: str, memo: str, user: dict):
-    """검토 상태 변경 및 판독 메모 저장 (검토 담당자 권한 및 상태 전이 규칙 검증)"""
+    """검토 상태 변경 및 판독 메모 저장 (Firestore Transaction 기반 권한·전이 검증 및 일관성 보장)"""
     require_permission(
         user,
         ["검토 담당자"],
         "검토 상태 변경 및 메모 작성 권한이 없습니다. (검토 담당자 전용)",
     )
 
-    db = get_db()
-    doc_ref = db.collection("cases").document(case_id)
-    snap = doc_ref.get()
-    if not snap.exists:
-        raise ValueError("존재하지 않는 케이스입니다.")
-
-    current_status = snap.to_dict().get("status")
-    # 상태 전이 규칙: 완료된 건은 '검토 중(재검토)'으로만 전환 가능
-    if current_status == "완료" and new_status == "접수":
-        raise ValueError("완료된 케이스는 접수 상태로 되돌릴 수 없습니다.")
-
-    doc_ref.update({
-        "status": new_status,
-        "reviewer": user["email"],
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    })
+    clean_status = (new_status or "").strip()
+    if clean_status not in VALID_STATUSES:
+        raise ValueError(f"정의되지 않은 검사 상태입니다: {clean_status}")
 
     clean_memo = (memo or "").strip()
-    if clean_memo:
-        db.collection("cases").document(case_id).collection("reviews").add({
-            "memo": clean_memo,
-            "author": user["email"],
-            "status_at_time": new_status,
-            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    actor_email = (user.get("email") or "").strip().lower()
+
+    db = get_db()
+    doc_ref = db.collection("cases").document(case_id)
+
+    @firestore.transactional
+    def _review_tx(transaction):
+        snap = doc_ref.get(transaction=transaction)
+        if not snap.exists:
+            raise ValueError("존재하지 않는 케이스입니다.")
+
+        data = snap.to_dict() or {}
+        assigned = (data.get("assigned_reviewer") or "").strip().lower()
+        if not assigned or assigned != actor_email:
+            raise PermissionError(
+                "현재 배정된 검토 담당자만 상태 변경 및 판독 메모를 저장할 수 있습니다."
+            )
+
+        current_status = data.get("status") or "접수"
+        allowed_next = get_allowed_next_statuses(current_status)
+        if clean_status not in allowed_next:
+            raise ValueError(
+                f"허용되지 않은 상태 변경입니다: '{current_status}' → '{clean_status}'"
+            )
+
+        if clean_status == current_status and not clean_memo:
+            raise ValueError("상태를 변경하거나 검토 메모를 입력하세요.")
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        transaction.update(doc_ref, {
+            "status": clean_status,
+            "reviewer": actor_email,
+            "updated_at": now_str,
         })
+
+        # 메모 없이 상태만 변경해도 변경 이력을 새 문서로 누적 저장 (기존 기록 덮어쓰기 방지)
+        review_ref = doc_ref.collection("reviews").document()
+        transaction.set(review_ref, {
+            "memo": clean_memo,
+            "author": actor_email,
+            "previous_status": current_status,
+            "status_at_time": clean_status,
+            "status_changed": current_status != clean_status,
+            "entry_type": "review" if clean_memo else "status_change",
+            "created_at": now_str,
+        })
+
+    _review_tx(db.transaction())
 
 
 def get_case_reviews(case_id: str, user: dict | None = None) -> list[dict]:
-    """특정 케이스의 검토 메모 및 이력 조회"""
-    require_permission(
-        _resolve_user(user),
-        ["등록 담당자", "검토 담당자"],
-        "검토 이력 조회 권한이 없습니다.",
-    )
-
-    db = get_db()
+    """특정 케이스의 검토 메모 및 상태 변경 이력 조회 (최신순, 접근 권한 검증 포함)"""
+    doc_ref, _ = verify_case_access(case_id, user=user, require_assigned_reviewer=False)
     docs = (
-        db.collection("cases")
-        .document(case_id)
-        .collection("reviews")
+        doc_ref.collection("reviews")
         .order_by("created_at", direction=firestore.Query.DESCENDING)
         .stream()
     )
