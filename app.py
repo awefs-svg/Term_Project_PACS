@@ -1,7 +1,7 @@
 from pathlib import Path
 import streamlit as st
 
-from backend.auth import login_with_email
+from backend.auth import check_permission, login_with_email
 from views.registration import show_registration
 from views.review import show_review
 
@@ -11,27 +11,32 @@ st.set_page_config(page_title="PACS", layout="wide")
 IMAGE_DIR = Path("data/images")
 IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 
-# 세션 상태 초기화
-if "user" not in st.session_state:
-    st.session_state.user = None
-if "current_image" not in st.session_state:
-    st.session_state.current_image = None
-if "previous_image" not in st.session_state:
-    st.session_state.previous_image = None
-if "selected_case" not in st.session_state:
-    st.session_state.selected_case = None
-if "replay_state" not in st.session_state:
-    st.session_state.replay_state = None
 
-# 활성 뷰어 및 영상 조작 상태
-if "active_viewer" not in st.session_state:
-    st.session_state.active_viewer = "current"
-if "current_zoom" not in st.session_state:
-    st.session_state.current_zoom = 1.0
-if "previous_zoom" not in st.session_state:
-    st.session_state.previous_zoom = 1.0
-if "viewer_mode" not in st.session_state:
-    st.session_state.viewer_mode = "none"
+def _init_session_state():
+    """기본 세션 상태 초기화"""
+    defaults = {
+        "user": None,
+        "current_image": None,
+        "previous_image": None,
+        "selected_case": None,
+        "replay_state": None,
+        "active_viewer": "current",
+        "current_zoom": 1.0,
+        "previous_zoom": 1.0,
+        "viewer_mode": "none",
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def _clear_user_session():
+    """로그아웃 시 사용자·영상·판독 관련 세션 상태 전체 초기화"""
+    st.session_state.clear()
+    _init_session_state()
+
+
+_init_session_state()
 
 # ==========================================
 # 0. 로그인 화면 (Firebase Authentication)
@@ -67,27 +72,16 @@ with header_col2:
     st.write(f"👤 **{user['email']}**")
     st.caption(f"역할: `{user['role']}`")
     if st.button("로그아웃"):
-        st.session_state.user = None
-        st.session_state.selected_case = None
-        st.session_state.replay_state = None
-
-        # 영상 및 조작 상태 초기화
-        st.session_state.current_image = None
-        st.session_state.previous_image = None
-        st.session_state.current_zoom = 1.0
-        st.session_state.previous_zoom = 1.0
-        st.session_state.active_viewer = "current"
-        st.session_state.viewer_mode = "none"
+        _clear_user_session()
         st.rerun()
 
 # ==========================================
 # 사용자 역할별 화면 실행
 # ==========================================
-if user["role"] == "등록 담당자":
+if check_permission(user, ["등록 담당자"]):
     show_registration(user)
-elif user["role"] == "검토 담당자":
+elif check_permission(user, ["검토 담당자"]):
     show_review(user)
-
 else:
-    st.error("접근 권한이 없는 사용자 입니다.")
-    st.stop
+    st.error("접근 권한이 없는 사용자입니다.")
+    st.stop()

@@ -17,16 +17,18 @@ from backend.firestore_db import (
     get_cases,
     filter_cases,
     get_processing_history,
-    record_processed_image,
-    record_processing_history,
+    record_processing_result_and_history,
     update_case_review,
 )
 
 from views.common import (
     _safe_slug,
-    get_study_storage_dir,
+    cleanup_created_paths,
     decode_image,
+    get_study_storage_dir,
+    resolve_storage_path,
     show_metadata,
+    to_storage_posix,
 )
 
 
@@ -40,7 +42,7 @@ def save_processed_image(study_id: str, algo: str, bgr: np.ndarray) -> str:
     if not ok:
         raise ValueError("처리 결과 PNG 인코딩에 실패했습니다.")
     out_path.write_bytes(buf.tobytes())
-    return out_path.as_posix()
+    return to_storage_posix(out_path)
 
 
 def extract_dicom_uid(metadata: dict | None, raw_bytes: bytes, filename: str) -> str:
@@ -67,14 +69,14 @@ def extract_slice_number(metadata: dict | None) -> str:
 def load_image_file(file_path):
     if not file_path:
         raise ValueError("영상 파일 경로가 없습니다.")
-    path = Path(file_path)
+    path = resolve_storage_path(file_path)
     if not path.is_file():
         raise FileNotFoundError("영상 파일을 찾을 수 없습니다.")
     raw = path.read_bytes()
 
     # 영상 디코딩 가능 여부 확인
     decode_image(raw, path.name)
-    return {"raw":raw, "filename": path.name, "selected_path":path.as_posix(), }
+    return {"raw":raw, "filename": path.name, "selected_path":to_storage_posix(path), }
 
 # 의료영상 썸네일 생성
 @st.cache_data(max_entries=128, show_spinner=False)
@@ -101,7 +103,7 @@ def select_ct_slice(image_data, viewer_key):
     series_index = st.selectbox(
         "CT 시리즈 선택",
         range(len(series)),
-        format_func=lambda i: (f"series{i+1}" f"({series[i]['slice_count']}장)"),
+        format_func=lambda i: f"series{i+1}({series[i]['slice_count']}장)",
         key=f"{key}_series",
     )
     slice_paths = series[series_index]["slice_paths"]
@@ -123,13 +125,16 @@ def select_ct_slice(image_data, viewer_key):
     else:
         index = 0
 
-    # 선택한 DICOM 영상 경로
-    path = Path(slice_paths[index])
-    selected_path = path.as_posix()
+    # 선택한 DICOM 영상 경로 (환경 호환 경로 해석)
+    path = resolve_storage_path(slice_paths[index])
+    selected_path = to_storage_posix(path)
 
     # 동일한 영상이면 기존 데이터 재사용
     if image_data.get("selected_path") == selected_path:
         return image_data
+
+    if not path.exists():
+        raise FileNotFoundError(f"선택한 슬라이스 파일을 찾을 수 없습니다: {slice_paths[index]}")
 
     # 새로운 영상 파일 읽기
     slice_data = load_image_file(selected_path)
@@ -157,10 +162,19 @@ def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarra
         enhanced = clahe.apply(gray)
         return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
     if algo == "Gaussian":
-        k = int(params["ksize"])
+        try:
+            k = int(params["ksize"])
+            sigma = float(params["sigma"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError("Gaussian Blur 커널 크기와 Sigma 값이 올바르지 않습니다.") from e
+
+        if k < 1 or k > 21:
+            raise ValueError("커널 크기는 1~21 범위여야 합니다.")
         if k % 2 == 0:
-            k += 1
-        sigma = float(params["sigma"])
+            k = min(k + 1, 21)
+        if sigma <= 0.0 or sigma > 10.0:
+            raise ValueError("Sigma는 0보다 크고 10.0 이하의 값이어야 합니다.")
+
         return cv2.GaussianBlur(bgr, (k, k), sigmaX=sigma)
     if algo == "Canny":
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
@@ -421,6 +435,7 @@ def show_review(user):
                         if st.session_state.active_viewer == "current":
                             st.session_state.viewer_mode = "none"
                         st.rerun()
+
         # 과거 영상 뷰어
         with previous:
             with st.container(key="previous_viewer"):
@@ -568,7 +583,7 @@ def show_review(user):
                                 continue
                             try:
                                 middle_index = len(slice_paths) // 2
-                                path = Path(slice_paths[middle_index])
+                                path = resolve_storage_path(slice_paths[middle_index])
                                 thumbnail, channels = create_thumbnail(path.read_bytes(), path.name,)
                                 series_items.append({"image":encode_thumbnail(thumbnail),
                                                      "label":f"Series {s_idx + 1}({len(slice_paths)}장)",
@@ -591,7 +606,7 @@ def show_review(user):
                         slice_items = []
                         for slice_idx, file_path in enumerate(slice_paths):
                             try:
-                                path = Path(file_path)
+                                path = resolve_storage_path(file_path)
                                 thumbnail, channels = create_thumbnail(path.read_bytes(), path.name,)
                                 slice_items.append({
                                     "image": encode_thumbnail(thumbnail),
@@ -609,7 +624,7 @@ def show_review(user):
                     # 일반 단일 영상
                     else:
                         try:
-                            path = Path(case.get("image_path"))
+                            path = resolve_storage_path(case.get("image_path"))
                             thumbnail, channels = create_thumbnail( path.read_bytes(), path.name, )
                             show_draggable_thumbnails([{
                                 "image":encode_thumbnail(thumbnail),
@@ -624,11 +639,11 @@ def show_review(user):
                     if proc_list:
                         with st.expander(f"저장된 처리 결과 보기 ({len(proc_list)}건)", expanded=False):
                             for p_idx, p_item in enumerate(reversed(proc_list)):
-                                p_path = Path(p_item.get("path", ""))
+                                p_raw_path = p_item.get("path", "")
                                 p_algo = p_item.get("algo", "RESULT")
                                 p_saved_at = p_item.get("saved_at", "")
                                 pc1, pc2 = st.columns([2.5, 1])
-                                pc1.caption(f"`{p_algo}` · `{p_saved_at}` · `{p_path.as_posix()}`")
+                                pc1.caption(f"`{p_algo}` · `{p_saved_at}` · `{p_raw_path}`")
                                 
                                 if pc2.button("뷰어 열기", key=f"open_proc_{cid}_{idx}_{p_idx}"):
                                     try:
@@ -656,6 +671,41 @@ def show_review(user):
                                         st.session_state.current_zoom = 1.0
                                         current_decoded = None
                                         st.error(f"처리 결과 조회 실패: {e}")
+                    ai_list = case.get("ai_results") or []
+                    if ai_list:
+                        with st.expander(f"저장된 AI 분석 결과 보기 ({len(ai_list)}건)", expanded=False):
+                            for a_idx, a_item in enumerate(reversed(ai_list)):
+                                a_model = a_item.get("model", "AI")
+                                a_saved_at = a_item.get("saved_at", "")
+                                a_overlay_raw = a_item.get("overlay_path","")
+
+                                ac1, ac2 = st.columns([2.5, 1])
+                                ac1.cpation(f"`{a_model}` · `{a_saved_at}` · `{a_overlay_raw}`")
+                                try:
+                                    a_overlay = resolve_storage_path(a_overlay_raw)
+                                except Exception:
+                                    a_overlay = None
+                                if a_overlay is not None and a_overlay.is_file() and ac2.button("Overlay 보기", key=f"open_ai_{cid}_{idx}_{a_idx}"):
+                                    try:
+                                        image_data = load_image_file(a_overlay_raw)
+                                        # 다른 환자의 영상을 열면 과거 영상 초기화
+                                        previous_image = st.session_state.previous_image
+                                        if previous_image is not None:
+                                            if previous_image.get("patient_id") != pid:
+                                                st.session_state.previous_image = None
+                                                st.session_state.previous_zoom = 1.0
+                                        st.session_state.current_image = {
+                                            **image_data,
+                                            "case_id": cid,
+                                            "patient_id": pid,
+                                        }
+                                        st.session_state.selected_case = case
+                                        st.session_state.replay_state = None
+                                        st.session_state.current_zoom = 1.0
+                                        st.rerun()
+                                    except Exception as e:
+                                        st.error(f"AI 분석 결과 읽기 실패: {e}")
+
         st.divider()
 
     # 왼쪽 하단 : 영상처리 및 ROI 분석
@@ -854,22 +904,25 @@ def show_review(user):
                     sel_case = st.session_state.selected_case
                     target_study_id = sel_case.get("study_id", sel_case["case_id"])
                     if st.button("처리 결과 저장 (검사 폴더 & DB 기록)"):
+                        saved_file_path: Path | None = None
                         try:
                             saved_path = save_processed_image(target_study_id, algo, processed_bgr)
+                            saved_file_path = resolve_storage_path(saved_path)
                             saved_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                             run_id = f"RUN-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
-                            updated_list = record_processed_image(
-                                sel_case["case_id"],
-                                {
-                                    "run_id": run_id,
-                                    "algo": algo,
-                                    "params": params,
-                                    "path": saved_path,
-                                    "saved_by": user["email"],
-                                    "saved_at": saved_at,
-                                },
-                            )
+                            result_info = {
+                                "run_id": run_id,
+                                "study_id": target_study_id,
+                                "dicom_uid": dicom_uid,
+                                "slice_number": slice_no,
+                                "source_path": st.session_state.current_image.get("selected_path", ""),
+                                "algo": algo,
+                                "params": params,
+                                "path": saved_path,
+                                "saved_by": user["email"],
+                                "saved_at": saved_at,
+                            }
                             history_entry = {
                                 "run_id": run_id,
                                 "dicom_uid": dicom_uid,
@@ -883,9 +936,11 @@ def show_review(user):
                                 "actor": user["email"],
                                 "executed_at": saved_at,
                             }
-                            updated_history = record_processing_history(
+                            updated_list, updated_history = record_processing_result_and_history(
                                 sel_case["case_id"],
+                                result_info,
                                 history_entry,
+                                user=user,
                             )
                             st.session_state.selected_case["processed_images"] = updated_list
                             st.session_state.selected_case["processing_history"] = updated_history
@@ -894,6 +949,8 @@ def show_review(user):
                             )
                             st.rerun()
                         except Exception as e:
+                            if saved_file_path is not None:
+                                cleanup_created_paths([saved_file_path])
                             st.error(f"처리 결과 저장 오류: {e}")
 
                 # #17 영상처리 및 변경 이력 조회 / 재현
@@ -926,7 +983,12 @@ def show_review(user):
                                     f"평균/표준편차: `{h_stats.get('mean', '-')}` / `{h_stats.get('std', '-')}`"
                                 )
                                 b_col1, b_col2 = st.columns([1, 1])
-                                out_file = Path(h_out) if h_out else None
+                                out_file = None
+                                if h_out:
+                                    try:
+                                        out_file = resolve_storage_path(h_out)
+                                    except Exception:
+                                        out_file = None
                                 if (
                                     out_file
                                     and out_file.exists()
