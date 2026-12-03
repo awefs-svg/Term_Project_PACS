@@ -138,10 +138,19 @@ def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarra
         enhanced = clahe.apply(gray)
         return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
     if algo == "Gaussian":
-        k = int(params["ksize"])
+        try:
+            k = int(params["ksize"])
+            sigma = float(params["sigma"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError("Gaussian Blur 커널 크기와 Sigma 값이 올바르지 않습니다.") from e
+
+        if k < 1 or k > 21:
+            raise ValueError("커널 크기는 1~21 범위여야 합니다.")
         if k % 2 == 0:
-            k += 1
-        sigma = float(params["sigma"])
+            k = min(k + 1, 21)
+        if sigma <= 0.0 or sigma > 10.0:
+            raise ValueError("Sigma는 0보다 크고 10.0 이하의 값이어야 합니다.")
+
         return cv2.GaussianBlur(bgr, (k, k), sigmaX=sigma)
     if algo == "Canny":
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
