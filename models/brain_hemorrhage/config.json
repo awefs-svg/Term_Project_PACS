@@ -1,0 +1,29 @@
+{
+  "model_architecture": "inception_v4",
+  "timm_model_name": "inception_v4",
+  "num_classes": 6,
+  "labels": [
+    "epidural",
+    "intraparenchymal",
+    "intraventricular",
+    "subarachnoid",
+    "subdural",
+    "any"
+  ],
+  "img_size": 299,
+  "mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "threshold": 0.5,
+  "task": "multi-label-classification",
+  "dataset": "RSNA Intracranial Hemorrhage Detection 2019",
+  "framework": "PyTorch + timm",
+  "best_val_auc": 0.7565
+}
