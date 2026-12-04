@@ -78,3 +78,68 @@ uv run streamlit run app.py
 - 초급프로젝트(PBL) 13주차 PBL DICOM task 이미지 처리
 - 의료영상과 PACS 특강
 - ChatGPT(GPT-6) => 개발 과정에서 코드 구성 참고
+
+## AI 뇌출혈 분석 모델 설치
+해당 프로젝트는 CNN-LSTM ResNet50 기반 사전학습 모델을 활용해 CT 시리즈 단위 뇌출혈 분류를 수행합니다.
+
+**모델 출처**
+- GitHub : https://github.com/vinbigdata-medical/midl2020-cnnlstm-ich
+- 사전학습 가중치 : https://www.kaggle.com/dattran2346/midl2020-cnn-lstm
+
+**설치 방법**
+1. 위 Kaggal 링크에서 best_resnet50.pth 파일을 다운로드합니다.
+2. 프로젝트 최상위 폴더에 models/cnn_lstm_ich 디렉터리를 생성합니다.
+3. 다운로드한 가중치 파일을 아래 경로에 배치합니다.
+=> models/cnn_lstm_ich/best_resnet50.pth
+4. 프로젝트 의존성을 설치합니다.
+=> uv sync
+5. PACS를 실행합니다.
+=> uv run streamlit run app.py
+
+모델 가중치 파일은 용량이 크므로 Git 저장소에 포함하지 않습니다. AI 분석 기능을 사용하려면 별도의 가중치 설치가 필요합니다. 해당 AI 분석 기능은 교육용으로 구현되었으며 실제 의료 진단을 대체하지 않습니다.
+
+**DICOM 의료영상 준비 방법**
+- 데이터셋: CQ500
+- 제공 기관: Qure.ai
+- 다운로드: https://academictorrents.com/details/47e9d8aab761e75fd0a81982fa62bddf3a173831
+- 파일 형식: DICOM (.dcm)
+
+1. 위 링크에 접속하여 데이터셋의 이용 조건을 확인합니다.
+2. Torrent 파일을 다운로드하고 qBittorrent 등의 프로그램으로 필요한 검사 데이터를 다운로드합니다.
+3. AI 성능 검증을 재현하는 경우 CQ500-CT-0부터 CQ500-CT-9까지 총 10개의 검사 데이터와 reads.csv 파일을 다운로드합니다.
+4. 프로젝트 최상위 폴더에 data/samples/brain_ct 디렉터리를 생성합니다.
+5. 검사 데이터의 압축을 해제하고 기존 검사 및 시리즈 폴더 구조를 유지한 상태로 아래 경로에 배치합니다.
+=> data/samples/brain_ct/
+6. 전문의 판독 정답 파일인 reads.csv를 아래 경로에 배치합니다.
+=> data/samples/reads.csv
+
+* reads.csv는 모델 성능 검증에만 사용하며 실제 AI 분석 기능을 실행할 때는 필요하지 않습니다.
+
+* PACS에서 AI 분석을 수행하려면 준비한 DICOM 검사 데이터를 영상 등록 기능을 통해 등록해야 합니다.
+
+**AI 모델 검증 방법**
+AI 모델 검증 방법
+: 모든 명령어는 프로젝트 최상위 폴더에서 실행합니다.
+
+- 사전학습 모델 복원 및 추론 테스트
+=> uv run python -u tests/test_cnn_lstm_model.py
+
+- 실제 DICOM 시리즈 추론 테스트
+=> uv run python -u tests/test_cnn_lstm_dicom.py
+
+- 전문의 판독 정답 기반 성능 검증
+=> uv run python -u tests/test_cnn_lstm_labels.py
+
+**데이터 저장 및 배포**
+- 원본 DICOM 파일: 파일 저장 공간
+- OpenCV 영상처리 결과 PNG: 파일 저장 공간
+- AI 모델 가중치: models/cnn_lstm_ich/best_resnet50.pth
+- 환자·검사 정보 및 영상 경로: Cloud Firestore
+- AI 분석 결과 및 영상처리 이력: Cloud Firestore
+
+**JCloud 배포 시 유의사항**
+- 모델 가중치 파일은 Git 저장소에 포함되지 않으므로 JCloud 배포 시에도 서버의 프로젝트 최상위 폴더를 기준으로 models/cnn_lstm_ich/best_resnet50.pth 경로에 별도로 배치해야 합니다.
+
+- 원본 DICOM 의료영상 및 영상처리 결과 PNG는 JCloud의 영구 저장 공간에 보관하며, 파일 경로와 AI 분석 결과 및 분석 이력은 Cloud Firestore에 저장합니다.
+
+- JCloud 배포가 완료된 이후에는 사용자가 별도로 모델 가중치를 설치할 필요 없이 웹 브라우저를 통해 AI 분석 기능을 이용할 수 있습니다.
