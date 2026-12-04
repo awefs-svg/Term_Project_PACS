@@ -6,6 +6,8 @@ import cv2
 import numpy as np
 import streamlit as st
 
+from ai_classifier import analyze_hemorrhage
+
 from imaging.interactive_viewer import show_interactive_viewer
 
 from imaging.drag_drop import ( encode_thumbnail, 
@@ -21,6 +23,7 @@ from backend.firestore_db import (
     get_processing_history,
     record_processing_result_and_history,
     update_case_review,
+    record_ai_analysis_result,
 )
 
 from views.common import (
@@ -210,9 +213,9 @@ def to_bgr(image, channels):
         return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
     return image.copy()
 
-
 # 영상 및 판독 정보 초기화
 def reset_review_state():
+    st.session_state.ai_analysis = None
     st.session_state.current_image = None
     st.session_state.previous_image = None
     st.session_state.selected_case = None
@@ -313,6 +316,96 @@ def select_series(case, series_index, viewer_key, slice_index = None):
         st.session_state.series_error = None
     except Exception as e:
         st.session_state.series_error = str(e)
+
+# AI 뇌출혈 분석
+def show_ai_analysis(user):
+    st.subheader("AI 뇌출혈 분석")
+    current = st.session_state.current_image
+
+    # CT 시리즈 선택 여부 확인
+    if not current or not current.get("series"):
+        st.info("현재 뷰어에 CT 시리즈를 불러와 주세요.")
+        st.session_state.ai_analysis = None
+        return
+    case_id = current["case_id"]
+    series_index = current["series_index"]
+
+    # 검사 접근 권한 및 시리즈 확인
+    try:
+        case = get_case_by_id(case_id, user=user)
+        slice_paths = case["series"][series_index]["slice_paths"]
+    except Exception as e:
+        st.session_state.ai_analysis = None
+        st.error(f"검사 조회 실패: {e}")
+        return
+    analysis_key = (case_id, series_index, tuple(slice_paths))
+
+    # 다른 시리즈 선택 시 기존 결과 초기화
+    saved = st.session_state.get("ai_analysis")
+    if saved and saved["key"] != analysis_key:
+        st.session_state.ai_analysis = None
+    # AI 분석 실행
+    if st.button("AI 분석 실행", key="run_ai_classification",
+                 type = "primary", width="stretch", icon=":material/neurology:"):
+        st.session_state.ai_analysis = None
+        try:
+            paths = [resolve_storage_path(path) for path in slice_paths]
+            with st.spinner("AI 뇌출혈 분석 중"):
+                analysis = analyze_hemorrhage(paths)
+
+            st.session_state.ai_analysis = {"key": analysis_key, "analysis": analysis,
+                                            "saved": False, "executed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        except Exception as e:
+            st.error(f"AI 분석 실패: {e}")
+    # 분석 결과 출력
+    saved = st.session_state.get("ai_analysis")
+    if saved:
+        analysis = saved["analysis"]
+        results = analysis["results"]
+        st.metric("전체 뇌출혈 예측 점수", f"{results['any']['score']:.2%}")
+
+        if results["any"]["suspected"]:
+            st.warning("모델 분류 기준: 출혈 의심")
+        else:
+            st.info("모델 분류 기준: 출혈 의심 기준 미만")
+        
+        for label, result in results.items():
+            if label != "any":
+                st.progress(result["score"],
+                            text=f"{label}: {result['score']:.2%}")
+        st.caption(f"모델: {analysis['model']}")
+        st.caption(f"분석 영상: {analysis['slice_count']}장")
+        st.caption(f"분석 시간: {analysis['inference_time']:.2f}초")
+
+        # AI 분석 결과 Firestore 저장
+        if st.button("AI 분석 결과 저장", key="save_ai_classification",
+                     icon=":material/save:", width="stretch", disabled=saved.get("saved", False)):
+            try:
+                ai_result_info ={ "analysis_type" : "AI Classification",
+                                 "model_name":analysis["model"],
+                                 "weights_id": "best_resnet50.pth",
+                                 "study_id": case.get("study_id", case_id),
+                                 "patient_id": case["patient_id"],
+                                 "study_uid": analysis["study_uid"],
+                                 "series_uid": analysis["series_uid"],
+                                 "slice_info": f"Series {series_index + 1} (전체 {analysis['slice_count']}장)",
+                                 "preprocess_config": {"channel_order": ["Bony","Subdural","Brain"],
+                                                       "brain":[40, 80],
+                                                       "subdural":[75, 215],
+                                                       "bony": [600, 2800], "image_size": 512},
+                                 "inference_config": {"threshold": analysis["threshold"],
+                                                      "activation":"sigmoid", "aggregation": "max"},
+                                 "quant_metrics": {"results": analysis["results"], "series_index": series_index,
+                                                   "slice_count": analysis["slice_count"], "inference_time": analysis["inference_time"]},
+                                 "actor": user["email"], "executed_at": saved["executed_at"] }
+                record_ai_analysis_result(case_id, ai_result_info, user=user)
+                saved["saved"] = True
+                st.session_state.ai_analysis = saved
+                st.rerun()
+            except Exception as e:
+                st.error(f"AI 분석 결과 저장 실패: {e}")
+        if saved.get("saved", False):
+            st.success("AI 분석 결과가 저장되었습니다.")
 
 # 검토 담당자 전용 화면
 def show_review(user):
@@ -769,6 +862,31 @@ def show_review(user):
                     if ai_list:
                         with st.expander(f"저장된 AI 분석 결과 보기 ({len(ai_list)}건)", expanded=False):
                             for a_idx, a_item in enumerate(reversed(ai_list)):
+                                # AI 출혈 분류 결과 조회
+                                if a_item.get("analysis_type") == "AI Classification": 
+                                    st.markdown(f"**{a_item.get('model_name', 'AI')}**")
+                                    st.caption(f"분석 일시: {a_item.get('executed_at','-')}")
+                                    st.caption(f"분석 대상: {a_item.get('slice_info', '-')}")
+
+                                    metrics = a_item.get("quant_metrics", {})
+                                    results = metrics.get("results", {})
+
+                                    if "any" in results:
+                                        st.metric("전체 뇌출혈 예측 점수", f"{results['any']['score']:.2%}")
+
+                                        if results["any"]["suspected"]:
+                                            st.warning("모델 분류 기준: 출혈 의심")
+                                        else:
+                                            st.info("모델 분류 기준: 출혈 의심 기준 미만")
+                                    
+                                    for label, result in results.items():
+                                        if label != "any":
+                                            st.progress( result["score"], text=f"{label}: {result['score']:.2%}")
+
+                                    st.caption(f"분석 시간: {metrics.get('inference_time',0):.2f}초")
+                                    st.divider()
+                                    continue
+                                
                                 a_model = a_item.get("model", "AI")
                                 a_saved_at = a_item.get("saved_at", "")
                                 a_overlay_raw = a_item.get("overlay_path","")
@@ -822,6 +940,8 @@ def show_review(user):
             st.rerun()
 
     with viewer:
+        show_ai_analysis(user)
+        st.divider()
         st.subheader("영상처리 및 ROI 분석")
 
         if st.session_state.current_image is None:
@@ -1145,14 +1265,45 @@ def show_review(user):
 
                             with st.container(border=True):
                                 if is_ai:
-                                    st.write(
-                                        f"**`[AI]` `{r_id}`** | **{h_item.get('analysis_type', 'AI Segmentation')}** · "
-                                        f"모델: `{h_item.get('model_name', '-')}` (`{h_item.get('model_version', '-')}`, 가중치: `{h_item.get('weights_id', '-')}`)\n"
-                                        f"실행자: `{h_actor}` · `{h_time}` · 대상: `{h_item.get('slice_info', 'N/A')}`\n"
-                                        f"UID(Study/Series/SOP): `{h_item.get('study_uid', 'N/A')}` / `{h_item.get('series_uid', 'N/A')}` / `{h_item.get('sop_instance_uid', 'N/A')}`\n"
-                                        f"전처리: `{h_item.get('preprocess_config', {})}` · 추론/후처리: `{h_item.get('inference_config', {})}` · "
-                                        f"정량 결과: `{h_item.get('quant_metrics', {})}`"
-                                    )
+                                    st.caption("AI 분석")
+                                    st.markdown(f"**{h_item.get('model_name', '-')}**")
+                                    st.caption(f"실행자: {h_actor} | {h_time}")
+                                    st.write(f"분석 대상: {h_item.get('slice_info', 'N/A')}")
+
+                                    with st.expander("분석 상세 정보"):
+                                        st.write(f"실행 ID: {r_id}")
+                                        st.write(f"분석 유형: {h_item.get('analysis_type', '-')}")
+                                        st.write(f"모델 버전: {h_item.get('model_version', '-')}")
+                                        st.write(f"가중치: {h_item.get('weights_id', '-')}")
+                                        st.write(f"Study UID: {h_item.get('study_uid', 'N/A')}")
+                                        st.write(f"Series UID: {h_item.get('series_uid', 'N/A')}")
+                                        st.write(f"SOP UID: {h_item.get('sop_instance_uid', 'N/A')}")
+                                        st.write("전처리 설정", h_item.get("preprocess_config", {}))
+                                        st.write("추론 설정", h_item.get("inference_config", {}))
+                                        st.write("정량 결과", h_item.get("quant_metrics", {}))
+
+                                    st.divider()
+
+                                    # AI 출혈 분류 분석 이력 조회
+                                    if h_item.get("analysis_type") == "AI Classification":
+                                        metrics = h_item.get("quant_metrics", {})
+                                        results = metrics.get("results", {})
+
+                                        if "any" in results:
+                                            st.metric("전체 뇌출혈 예측 점수", f"{results['any']['score']:.2%}")
+
+                                            if results["any"]["suspected"]:
+                                                st.warning("모델 분류 기준: 출혈 의심")
+                                            else:
+                                                st.info("모델 분류 기준: 출혈 의심 기준 미만")
+
+                                        for label, result in results.items():
+                                            if label != "any":
+                                                st.progress(result["score"], text=f"{label}: {result['score']:.2%}")
+
+                                        st.caption(f"분석 시간: {metrics.get('inference_time',0):.2f}초")
+                                        continue
+
                                     ai_c1, ai_c2 = st.columns(2)
                                     for btn_col, label, path_key in [
                                         (ai_c1, "분할 마스크 보기", "mask_path"),
@@ -1192,12 +1343,23 @@ def show_review(user):
                                     h_roi = h_item.get("roi", {})
                                     h_stats = h_item.get("roi_stats", {})
                                     h_out = h_item.get("output_path", "")
-                                    st.write(
-                                        f"**`[OpenCV]` `{r_id}`** | **{h_algo}** (`{h_params}`) · 실행자: `{h_actor}` · `{h_time}`\n"
-                                        f"UID: `{h_uid}` · 슬라이스: `{h_slice}` · "
-                                        f"ROI: `({h_roi.get('x')}, {h_roi.get('y')}, {h_roi.get('width')}x{h_roi.get('height')})` · "
-                                        f"평균/표준편차: `{h_stats.get('mean', '-')}` / `{h_stats.get('std', '-')}`"
-                                    )
+                                    st.caption("OpenCV 영상처리")
+                                    st.markdown(f"**{h_algo}**")
+                                    st.caption(f"실행자: {h_actor} | {h_time}")
+                                    st.write(f"분석 대상: Slice {h_slice}")
+
+                                    with st.expander("분석 상세 정보"):
+                                        st.write(f"실행 ID: {r_id}")
+                                        st.write(f"DICOM UID: {h_uid}")
+                                        st.write("처리 설정", h_params)
+                                        st.write("ROI 영역", h_roi)
+                                        st.write("ROI 통계", h_stats)
+
+                                    st.divider()
+
+                                    stat_c1, stat_c2 = st.columns(2)
+                                    stat_c1.metric("평균", h_stats.get("mean", "-"))
+                                    stat_c2.metric("표준편차", h_stats.get("std", "-"))
                                     b_col1, b_col2 = st.columns([1, 1])
                                     out_file = None
                                     if h_out:
@@ -1223,7 +1385,7 @@ def show_review(user):
                                             st.session_state.current_zoom = 1.0
                                             st.rerun()
                                         except Exception as e:
-                                            st.error(f"AI 분석 결과 조회 실패: {e}")
+                                            st.error(f"영상처리 결과 조회 실패: {e}")
                                     
                                     if b_col2.button(
                                         "설정 재현", key=f"hist_replay_{sel_cid}_{r_id}_{h_idx}"
