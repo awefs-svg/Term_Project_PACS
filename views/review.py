@@ -149,6 +149,40 @@ def select_ct_slice(image_data, viewer_key):
 def select_viewer(viewer_key):
     st.session_state.active_viewer = viewer_key
 
+# windowing 설정
+def set_windowing(viewer_key, ww, wl):
+    if ww is None or wl is None:
+        ww, wl = None, None
+    st.session_state[f"{viewer_key}_ww"] = ww
+    st.session_state[f"{viewer_key}_wl"] = wl
+
+# windowing 설정 UI
+def show_windowing(viewer_key):
+    ww_key = f"{viewer_key}_ww"
+    wl_key = f"{viewer_key}_wl"
+    if ww_key not in st.session_state:
+        set_windowing(viewer_key, 80, 40)
+    st.markdown("**window / Level 설정**")
+    p1, p2, p3 = st.columns(3)
+    p1.button("Brain", key=f"{viewer_key}_brain",on_click=set_windowing,
+              args=(viewer_key, 80, 40), width="stretch")
+    p2.button("Bone", key=f"{viewer_key}_bone",on_click=set_windowing,
+              args=(viewer_key, 2000, 500), width="stretch")
+    p3.button("초기화", key=f"{viewer_key}_window_reset", on_click=set_windowing,
+              args=(viewer_key, None, None), width="stretch")
+
+    if st.session_state[ww_key] is None:
+        st.info("기본 영상 표시 방식이 적용되었습니다.")
+        if st.button("사용자 지정", key=f"{viewer_key}_custom"):
+            set_windowing(viewer_key, 80, 40)
+            st.rerun()
+        return
+    st.session_state[f"_{ww_key}"] = st.session_state[ww_key]
+    st.session_state[f"_{wl_key}"] = st.session_state[wl_key]
+    st.slider("Window Width(WW)", min_value=1, max_value=4000, key=f"_{ww_key}"
+    ,on_change=lambda: st.session_state.update({ww_key: st.session_state[f"_{ww_key}"]}))
+    st.slider("Window Level(WL)", min_value=-1000, max_value=2000, key=f"_{wl_key}"
+    ,on_change=lambda: st.session_state.update({wl_key: st.session_state[f"_{wl_key}"]}))
 
 # 영상처리 알고리즘 적용
 def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarray:
@@ -226,6 +260,10 @@ def reset_review_state():
     st.session_state.active_viewer = "current"
     st.session_state.viewer_mode = "none"
 
+    # windowing 설정 초기화
+    set_windowing("current", None, None)
+    set_windowing("previous", None, None)
+
 # 선택한 CT 시리즈를 뷰어에 표시
 def open_series(case, series_index, viewer_key, slice_index = None):
     cid = case["case_id"]
@@ -272,6 +310,9 @@ def open_series(case, series_index, viewer_key, slice_index = None):
     st.session_state.active_viewer = viewer_key
     st.session_state.viewer_mode = "none"
 
+    # windowing 초기화
+    set_windowing(viewer_key, None, None)
+
 # 일반 단일 영상을 뷰어에 표시
 def open_single_image(case, viewer_key):
     cid = case["case_id"]
@@ -299,6 +340,9 @@ def open_single_image(case, viewer_key):
     st.session_state[f"{viewer_key}_zoom"] = 1.0
     st.session_state.active_viewer = viewer_key
     st.session_state.viewer_mode = "none"
+
+    # windowing 초기화
+    set_windowing(viewer_key, None, None)
 
 # Drop된 영상 정보에 따라 영상 조회
 def open_dropped_image(case, payload, viewer_key):
@@ -500,10 +544,19 @@ def show_review(user):
             st.rerun()
 
     with tool4:
-        st.button("W/L", icon=":material/brightness_6:", width="stretch", disabled=True)
+        active_image = st.session_state[f"{active}_image"]
+        is_dicom=(active_image is not None and active_image["filename"].lower().endswith(".dcm"))
+        if st.button("WW/WL", icon=":material/brightness_6:", 
+                     width="stretch",disabled=not is_dicom, type="primary" if st.session_state.viewer_mode == "window" else "secondary"):
+            if st.session_state.viewer_mode == "window":
+                st.session_state.viewer_mode = "none"
+            else:
+                st.session_state.viewer_mode = "window"
+            st.rerun()
 
     with tool5:
-        st.button("ROI", icon=":material/crop_free:", width="stretch", disabled=True)
+        st.button("ROI", icon=":material/crop_free:", 
+                     width="stretch",disabled=True,)
 
     with tool6:
         if st.button(
@@ -514,8 +567,14 @@ def show_review(user):
         ):
             st.session_state[zoom_key] = 1.0
             st.session_state.viewer_mode = "none"
+            
+            # 활성 뷰어 Windowing 초기화
+            set_windowing(active, None, None)
+            
             st.rerun()
-
+    # 활성 뷰어 windowing 설정
+    if st.session_state.viewer_mode == "window" and is_dicom:
+        show_windowing(active)
     st.divider()
 
     # 현재 영상 디코딩 결과 초기화
@@ -570,6 +629,8 @@ def show_review(user):
                         current_decoded = decode_image(
                             st.session_state.current_image["raw"],
                             st.session_state.current_image["filename"],
+                            st.session_state.get("current_ww"),
+                            st.session_state.get("current_wl"),
                         )
 
                         image, channels, metadata = current_decoded
@@ -602,6 +663,7 @@ def show_review(user):
                         st.session_state.selected_case = None
                         st.session_state.replay_state = None
 
+                        set_windowing("current", None, None)
                         if st.session_state.active_viewer == "current":
                             st.session_state.viewer_mode = "none"
                         st.rerun()
@@ -630,6 +692,8 @@ def show_review(user):
                         previous_decoded = decode_image(
                             st.session_state.previous_image["raw"],
                             st.session_state.previous_image["filename"],
+                            st.session_state.get("previous_ww"),
+                            st.session_state.get("previous_wl")
                         )
                         image, channels, metadata = previous_decoded
 
@@ -652,6 +716,7 @@ def show_review(user):
                     if st.button("과거 영상 닫기"):
                         st.session_state.previous_image = None
                         st.session_state.previous_zoom = 1.0
+                        set_windowing("previous", None, None)
 
                         if st.session_state.active_viewer == "previous":
                             st.session_state.viewer_mode = "none"
@@ -850,6 +915,7 @@ def show_review(user):
                                         st.session_state.selected_case = case
                                         st.session_state.replay_state = None
                                         st.session_state.current_zoom = 1.0
+                                        set_windowing("current", None, None)
                                         st.rerun()
                                     except Exception as e:
                                         st.session_state.current_image = None
@@ -914,6 +980,7 @@ def show_review(user):
                                         st.session_state.selected_case = case
                                         st.session_state.replay_state = None
                                         st.session_state.current_zoom = 1.0
+                                        set_windowing("current", None, None)
                                         st.rerun()
                                     except Exception as e:
                                         st.error(f"AI 분석 결과 읽기 실패: {e}")
@@ -1184,6 +1251,12 @@ def show_review(user):
                             saved_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                             run_id = f"RUN-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
+                            # 영상처리에 사용한 windowing 설정
+                            windowing = {
+                                "ww": st.session_state.get("current_ww") if metadata is not None else None,
+                                "wl": st.session_state.get("current_wl") if metadata is not None else None,
+                            }
+
                             result_info = {
                                 "run_id": run_id,
                                 "study_id": target_study_id,
@@ -1192,6 +1265,7 @@ def show_review(user):
                                 "source_path": st.session_state.current_image.get("selected_path", ""),
                                 "algo": algo,
                                 "params": params,
+                                "windowing": windowing,
                                 "path": saved_path,
                                 "saved_by": user["email"],
                                 "saved_at": saved_at,
@@ -1200,8 +1274,10 @@ def show_review(user):
                                 "run_id": run_id,
                                 "dicom_uid": dicom_uid,
                                 "slice_number": slice_no,
+                                "source_path": st.session_state.current_image.get("selected_path", ""),
                                 "algo": algo,
                                 "params": params,
+                                "windowing": windowing,
                                 "roi_target": roi_target,
                                 "roi": {"x": rx, "y": ry, "width": rw, "height": rh},
                                 "roi_stats": roi_stats,
@@ -1332,12 +1408,14 @@ def show_review(user):
                                                     }
                                                 st.session_state.replay_state = None
                                                 st.session_state.current_zoom = 1.0
+                                                set_windowing("current", None, None)
                                                 st.rerun()
                                             except Exception as e:
                                                 st.error(f"AI 분석 결과 조회 실패: {e}")
                                 else:
                                     h_algo = h_item.get("algo", "-")
                                     h_params = h_item.get("params", {})
+                                    h_windowing = h_item.get("windowing") or {}
                                     h_uid = h_item.get("dicom_uid", "N/A")
                                     h_slice = h_item.get("slice_number", "N/A")
                                     h_roi = h_item.get("roi", {})
@@ -1352,6 +1430,12 @@ def show_review(user):
                                         st.write(f"실행 ID: {r_id}")
                                         st.write(f"DICOM UID: {h_uid}")
                                         st.write("처리 설정", h_params)
+                                        # windowing 설정 조회
+                                        if h_windowing.get("ww") is not None:
+                                            st.write(f"Window width: {h_windowing.get('ww')}")
+                                            st.write(f"Window Level: {h_windowing.get('wl')}")
+                                        else:
+                                            st.caption("별도 windowing 설정 없음")
                                         st.write("ROI 영역", h_roi)
                                         st.write("ROI 통계", h_stats)
 
@@ -1383,6 +1467,7 @@ def show_review(user):
                                             }
                                             st.session_state.replay_state = None
                                             st.session_state.current_zoom = 1.0
+                                            set_windowing("current", None, None)
                                             st.rerun()
                                         except Exception as e:
                                             st.error(f"영상처리 결과 조회 실패: {e}")
@@ -1390,16 +1475,24 @@ def show_review(user):
                                     if b_col2.button(
                                         "설정 재현", key=f"hist_replay_{sel_cid}_{r_id}_{h_idx}"
                                     ):
-                                        st.session_state.replay_state = {
-                                            "algo": h_algo,
-                                            "params": h_params,
-                                            "roi_target": h_item.get("roi_target", "처리 결과"),
-                                            "roi": h_roi,
-                                        }
-                                        st.session_state.replay_nonce = (
-                                            st.session_state.get("replay_nonce", 0) + 1
-                                        )
-                                        st.rerun()
+                                        current_image = st.session_state.current_image
+                                        # 기존 분석 대상 영상인지 확인
+                                        if current_image is None or dicom_uid != h_uid:
+                                            st.warning("기존 분석 대상 영상을 먼저 불러와주세요.")
+                                        else:
+                                            # 기존 Windowing 설정 복원
+                                            set_windowing("current", h_windowing.get("ww"),h_windowing.get("wl"))
+                                        
+                                            st.session_state.replay_state = {
+                                                "algo": h_algo,
+                                                "params": h_params,
+                                                "roi_target": h_item.get("roi_target", "처리 결과"),
+                                                "roi": h_roi,
+                                            }
+                                            st.session_state.replay_nonce = (
+                                                st.session_state.get("replay_nonce", 0) + 1
+                                            )
+                                            st.rerun()
     # 오른쪽 하단 : 검토 및 판독 관리
     with worklist:
         st.subheader("검토 및 판독 관리")

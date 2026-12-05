@@ -49,6 +49,29 @@ def extract_metadata(ds):
         for key, value in metadata.items()
     }
 
+# HU 기반 Windowing
+def apply_windowing(hu, valid_mask, ww, wl, meatadata):
+    if ww <= 0:
+        raise ValueError("window width는 0보다 커야합니다.")
+    #windowing 범위 계산
+    window_min = wl - (ww / 2)
+    window_max = wl + (ww / 2)
+
+    # 화면 출력용 영상 생성
+    display_image = np.zeros(hu.shape, dtype=np.uint8)
+    # 유효한 HU 추출
+    valid_hu = hu[valid_mask]
+    # wndowing 범위를 벗어나는 값 제한
+    clipped = np.clip(valid_hu, window_min, window_max)
+    # 0~255 밝기 변환
+    normalized = 255 * ((clipped - window_min) / ww)
+    display_image[valid_mask] = normalized.astype(np.uint8)
+
+    # MONOCHROME1 영상의 밝기 반전
+    if meatadata.get("photometric_interpretation") == "MONOCHROME1":
+        display_image[valid_mask] = 255 - display_image[valid_mask]
+    return display_image
+
 # DICOM 처리 코드
 def read_dicom(raw):
     # 입력 데이터 확인
