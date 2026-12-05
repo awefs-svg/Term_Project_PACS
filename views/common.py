@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 import streamlit as st
 
-from imaging.dicom_reader import read_dicom
+from imaging.dicom_reader import read_dicom, apply_windowing
 
 # 기본 영구 저장 디렉터리 (상대 경로 기준)
 DEFAULT_IMAGE_ROOT = Path("data/images")
@@ -144,17 +144,28 @@ def save_ai_result_files(
         "created_files": created_files,
     }
 
+# DICOM 원본 데이터 캐싱
+@st.cache_data(max_entries=64, show_spinner=False)
+def decode_dicom(raw):
+    return read_dicom(raw)
 
 # 영상 파일 읽기 및 디코딩 결과 캐싱
 @st.cache_data(max_entries=64, show_spinner=False)
-def decode_image(raw, filename):
+def decode_image(raw, filename, ww=None, wl=None):
     if not raw:
         raise ValueError("영상 파일 데이터가 비어 있거나 손상되었습니다.")
 
     # DICOM 영상 처리
     if filename.lower().endswith(".dcm"):
-        result = read_dicom(raw)
-        return result["display_image"], "GRAY", result["metadata"]
+        result = decode_dicom(raw)
+        image = result["display_image"]
+
+        # Hu 기반 Windowing
+        if ww is not None and wl is not None:
+            image = apply_windowing(result["hu"],result["valid_mask"],
+                                    ww, wl, result["metadata"])
+        
+        return image, "GRAY", result["metadata"]
 
     # 일반 이미지 처리
     image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
