@@ -18,6 +18,8 @@ WEIGHT_PATH = BASE_DIR / "models" / "cnn_lstm_ich" / "best_resnet50.pth"
 LABELS = ["any", "intraparenchymal", "intraventricular",
           "subarachnoid", "subdural", "epidural"]
 THRESHOLD = 0.5
+BATCH_SIZE = 4
+CPU_THREADS = 4
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
@@ -64,6 +66,8 @@ class ResNet3D(nn.Module):
 # 4. 사전학습 모델 불러오기
 @st.cache_resource(show_spinner=False)
 def load_model():
+    torch.set_num_threads(CPU_THREADS)
+    
     model = ResNet3D()
     checkpoint = torch.load(WEIGHT_PATH, map_location ="cpu", weights_only=True)
     model.load_state_dict(checkpoint["state_dict"], strict=True)
@@ -105,14 +109,15 @@ def preprocess_dicom(ds):
     return torch.from_numpy(image).float()
 
 # 8. CT 시리즈 단위 추론
-def analyze_series(model, datasets):
+def analyze_series(model, datasets, progress_callback=None):
     features = []
     with torch.inference_mode():
-        for ds in datasets:
-            image = preprocess_dicom(ds)
-            image = image.unsqueeze(0)
+        # CT 영상을 배치 단위로 CNN에 전달
+        for start in range(0, len(datasets), BATCH_SIZE):
+            batch = datasets[start:start + BATCH_SIZE]
+            images = torch.stack([preprocess_dicom(ds) for ds in batch])
 
-            x = model.layer0(image)
+            x = model.layer0(images)
             x = model.layer1(x)
             x = model.layer2(x)
             x = model.layer3(x)
@@ -121,9 +126,17 @@ def analyze_series(model, datasets):
             x = F.adaptive_avg_pool2d(x, 1)
             x = torch.flatten(x, 1)
             features.append(x)
+
+            if progress_callback is not None:
+                progress_callback(
+                    min(start + BATCH_SIZE, len(datasets)),
+                    len(datasets),
+                )
+
+        # 전체 CT 시리즈의 특징 결합
         x = torch.cat(features, dim=0)
         x = x.unsqueeze(0)
-
+        # LSTM을 이용한 전체 시리즈 분석
         x, _ = model.decoder.recurrent(x)
         logits = model.decoder.fc(x)
         scores = torch.sigmoid(logits)
@@ -135,7 +148,8 @@ def analyze_series(model, datasets):
     return scores, study_scores
 
 # 9.PACS AI 출혈 분석 
-def analyze_hemorrhage(slice_paths):
+def analyze_hemorrhage(slice_paths, progress_callback=None):
+    total_start = time.perf_counter()
     if not slice_paths:
         raise ValueError("분석할 CT 영상이 없습니다.")
     datasets = [ pydicom.dcmread(path) for path in slice_paths ]
@@ -149,7 +163,7 @@ def analyze_hemorrhage(slice_paths):
     model = load_model()
 
     start_time = time.perf_counter()
-    _, study_scores = analyze_series(model, datasets)
+    _, study_scores = analyze_series(model, datasets, progress_callback)
     elapsed = time.perf_counter() - start_time
 
     results = {}
@@ -165,5 +179,6 @@ def analyze_hemorrhage(slice_paths):
         "threshold": THRESHOLD,
         "slice_count": len(datasets),
         "inference_time": elapsed,
+        "total_time": time.perf_counter() - total_start,
         "results": results
     }

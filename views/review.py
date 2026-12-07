@@ -1,17 +1,11 @@
-from datetime import datetime
-import hashlib
-from pathlib import Path
-import uuid
 import cv2
-import numpy as np
 import streamlit as st
 
-from imaging.roi_analysis import(
-    extract_roi, calculate_roi_status,
-    analyze_hu_roi, calculate_roi_area,
-)
-
-from ai_classifier import analyze_hemorrhage
+from views.review_report import ( show_processing_history, 
+                                 show_review_report )
+from views.review_ai import show_ai_analysis
+from views.review_analysis import ( show_image_analysis,
+                                   extract_dicom_uid, )
 
 from imaging.interactive_viewer import show_interactive_viewer
 
@@ -19,62 +13,22 @@ from imaging.drag_drop import ( encode_thumbnail,
                                show_draggable_thumbnails, show_drop_target, )
 
 from backend.firestore_db import (
-    assign_case_reviewer,
-    get_allowed_next_statuses,
     get_case_by_id,
-    get_case_reviews,
     get_cases,
     filter_cases,
-    get_processing_history,
-    record_processing_result_and_history,
-    update_case_review,
-    record_ai_analysis_result,
 )
 
 from views.common import (
-    _safe_slug,
-    cleanup_created_paths,
     decode_image,
-    decode_dicom,
-    get_study_storage_dir,
     resolve_storage_path,
     show_metadata,
     to_storage_posix,
 )
 
-
-def save_processed_image(study_id: str, algo: str, bgr: np.ndarray) -> str:
-    """영상처리 결과를 검사별 processed 폴더에 PNG로 저장하고 경로 반환"""
-    out_dir = get_study_storage_dir(study_id) / "processed"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_path = out_dir / f"{_safe_slug(algo)}_{ts}_{uuid.uuid4().hex[:6]}.png"
-    ok, buf = cv2.imencode(".png", bgr)
-    if not ok:
-        raise ValueError("처리 결과 PNG 인코딩에 실패했습니다.")
-    out_path.write_bytes(buf.tobytes())
-    return to_storage_posix(out_path)
-
-
-def extract_dicom_uid(metadata: dict | None, raw_bytes: bytes, filename: str) -> str:
-    """DICOM 메타데이터에서 UID를 추출하거나 파일 기반 fallback UID 생성"""
-    if isinstance(metadata, dict):
-        for key in ("sop_instance_uid", "SOPInstanceUID", "study_instance_uid", "StudyInstanceUID"):
-            val = metadata.get(key)
-            if val:
-                return str(val)
-    digest = hashlib.sha1(raw_bytes).hexdigest()[:12]
-    prefix = "DCM" if filename.lower().endswith(".dcm") else "IMG"
-    return f"{prefix}-{digest}"
-
-
-def extract_slice_number(metadata: dict | None) -> str:
-    """DICOM instance_number 등 슬라이스 정보 반환"""
-    if isinstance(metadata, dict):
-        inst = metadata.get("instance_number")
-        if inst is not None and str(inst).strip() != "":
-            return str(inst)
-    return "N/A"
+# 영상 뷰어 및 워크리스트 높이
+PANEL_HEIGHT = 600
+IMAGE_HEIGHT = 280
+DROP_HEIGHT = 520
 
 # 영상 파일 조회 및 유효성 검증
 def load_image_file(file_path):
@@ -105,6 +59,8 @@ def select_ct_slice(image_data, viewer_key):
     series = image_data.get("series") or []
     # 일반 이미지 및 기존 단일 영상
     if not series:
+        scale = st.session_state[f"{viewer_key}_zoom"]
+        st.caption(f"확대 배율: {scale:.2f}x")
         return image_data
     # 검사별 위젯 구분
     case_id = image_data["case_id"]
@@ -112,8 +68,10 @@ def select_ct_slice(image_data, viewer_key):
 
     # 현재 뷰어에 등록된 CT 시리즈
     series_index = image_data.get("series_index", 0)
+    scale = st.session_state[f"{viewer_key}_zoom"]
     st.caption(f"Series {series_index + 1}"
-               f"({len(series[series_index]['slice_paths'])}장)")
+               f"({len(series[series_index]['slice_paths'])}장) | "
+               f"확대 배율: {scale:.2f}x")
     slice_paths = series[series_index]["slice_paths"]
     if not slice_paths:
         raise ValueError("선택한 시리즈에 영상이 없습니다.")
@@ -128,6 +86,7 @@ def select_ct_slice(image_data, viewer_key):
                 min_value = 1,
                 max_value = len(slice_paths),
                 key=slice_key,
+                label_visibility="collapsed",
             ) - 1
     else:
         index = 0
@@ -150,10 +109,16 @@ def select_ct_slice(image_data, viewer_key):
         **slice_data,
     }
 
-
 # 활성 뷰어 변경
 def select_viewer(viewer_key):
     st.session_state.active_viewer = viewer_key
+
+# 하단 분석 및 검토 메뉴 변경
+def select_review_menu(menu):
+    if st.session_state.get("review_menu") == menu:
+        st.session_state.review_menu = None
+    else:
+        st.session_state.review_menu = menu
 
 # windowing 설정
 def set_windowing(viewer_key, ww, wl):
@@ -190,71 +155,9 @@ def show_windowing(viewer_key):
     st.slider("Window Level(WL)", min_value=-1000, max_value=2000, key=f"_{wl_key}"
     ,on_change=lambda: st.session_state.update({wl_key: st.session_state[f"_{wl_key}"]}))
 
-# 영상처리 알고리즘 적용
-def apply_image_algorithm(bgr: np.ndarray, algo: str, params: dict) -> np.ndarray:
-    if algo == "CLAHE":
-        try:
-            clip_limit = float(params["clip_limit"])
-            grid = int(params["tile_grid"])
-        except (KeyError, TypeError, ValueError) as e:
-            raise ValueError("CLAHE Clip Limit과 Tile Grid Size 값이 올바르지 않습니다.") from e
-
-        if clip_limit < 0.5 or clip_limit > 8.0:
-            raise ValueError("Clip Limit은 0.5~8.0 범위여야 합니다.")
-        if grid < 2 or grid > 16:
-            raise ValueError("Tile Grid Size는 2~16 범위여야 합니다.")
-
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        clahe = cv2.createCLAHE(
-            clipLimit=clip_limit,
-            tileGridSize=(grid, grid),
-        )
-        enhanced = clahe.apply(gray)
-        return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
-    if algo == "Gaussian":
-        try:
-            k = int(params["ksize"])
-            sigma = float(params["sigma"])
-        except (KeyError, TypeError, ValueError) as e:
-            raise ValueError("Gaussian Blur 커널 크기와 Sigma 값이 올바르지 않습니다.") from e
-
-        if k < 1 or k > 21:
-            raise ValueError("커널 크기는 1~21 범위여야 합니다.")
-        if k % 2 == 0:
-            k = min(k + 1, 21)
-        if sigma <= 0.0 or sigma > 10.0:
-            raise ValueError("Sigma는 0보다 크고 10.0 이하의 값이어야 합니다.")
-
-        return cv2.GaussianBlur(bgr, (k, k), sigmaX=sigma)
-    if algo == "Canny":
-        try:
-            th1 = int(params["th1"])
-            th2 = int(params["th2"])
-        except (KeyError, TypeError, ValueError) as e:
-            raise ValueError("Canny 임계값(Low/High)이 올바르지 않습니다.") from e
-
-        if th1 < 0 or th1 > 255 or th2 < 0 or th2 > 255:
-            raise ValueError("Canny 임계값은 0~255 범위여야 합니다.")
-        if th1 >= th2:
-            raise ValueError("Low Threshold는 High Threshold보다 작아야 합니다.")
-
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        edges = cv2.Canny(
-            gray,
-            threshold1=th1,
-            threshold2=th2,
-        )
-        return cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
-
-
-# 영상처리를 위한 BGR 영상 변환
-def to_bgr(image, channels):
-    if channels == "GRAY":
-        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-    return image.copy()
-
 # 영상 및 판독 정보 초기화
 def reset_review_state():
+    st.session_state.review_menu = "analysis"
     st.session_state.ai_analysis = None
     st.session_state.current_image = None
     st.session_state.previous_image = None
@@ -270,6 +173,19 @@ def reset_review_state():
     # windowing 설정 초기화
     set_windowing("current", None, None)
     set_windowing("previous", None, None)
+
+# 선택한 뷰어 영상 닫기
+def close_viewer(viewer_key):
+    st.session_state[f"{viewer_key}_image"] = None
+    st.session_state[f"{viewer_key}_zoom"] = 1.0
+    set_windowing(viewer_key, None, None)
+    if viewer_key == "current":
+        st.session_state.selected_case = None
+        st.session_state.replay_state = None
+        st.session_state.roi_image_key = None
+        st.session_state.ai_analysis = None
+    if st.session_state.active_viewer == viewer_key:
+        st.session_state.viewer_mode = "none"
 
 # 선택한 CT 시리즈를 뷰어에 표시
 def open_series(case, series_index, viewer_key, slice_index = None):
@@ -368,102 +284,11 @@ def select_series(case, series_index, viewer_key, slice_index = None):
     except Exception as e:
         st.session_state.series_error = str(e)
 
-# AI 뇌출혈 분석
-def show_ai_analysis(user):
-    st.subheader("AI 뇌출혈 분석")
-    current = st.session_state.current_image
-
-    # CT 시리즈 선택 여부 확인
-    if not current or not current.get("series"):
-        st.info("현재 뷰어에 CT 시리즈를 불러와 주세요.")
-        st.session_state.ai_analysis = None
-        return
-    case_id = current["case_id"]
-    series_index = current["series_index"]
-
-    # 검사 접근 권한 및 시리즈 확인
-    try:
-        case = get_case_by_id(case_id, user=user)
-        slice_paths = case["series"][series_index]["slice_paths"]
-    except Exception as e:
-        st.session_state.ai_analysis = None
-        st.error(f"검사 조회 실패: {e}")
-        return
-    analysis_key = (case_id, series_index, tuple(slice_paths))
-
-    # 다른 시리즈 선택 시 기존 결과 초기화
-    saved = st.session_state.get("ai_analysis")
-    if saved and saved["key"] != analysis_key:
-        st.session_state.ai_analysis = None
-    # AI 분석 실행
-    if st.button("AI 분석 실행", key="run_ai_classification",
-                 type = "primary", width="stretch", icon=":material/neurology:"):
-        st.session_state.ai_analysis = None
-        try:
-            paths = [resolve_storage_path(path) for path in slice_paths]
-            with st.spinner("AI 뇌출혈 분석 중"):
-                analysis = analyze_hemorrhage(paths)
-
-            st.session_state.ai_analysis = {"key": analysis_key, "analysis": analysis,
-                                            "saved": False, "executed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-        except Exception as e:
-            st.error(f"AI 분석 실패: {e}")
-    # 분석 결과 출력
-    saved = st.session_state.get("ai_analysis")
-    if saved:
-        analysis = saved["analysis"]
-        results = analysis["results"]
-        st.metric("전체 뇌출혈 예측 점수", f"{results['any']['score']:.2%}")
-
-        if results["any"]["suspected"]:
-            st.warning("모델 분류 기준: 출혈 의심")
-        else:
-            st.info("모델 분류 기준: 출혈 의심 기준 미만")
-        
-        for label, result in results.items():
-            if label != "any":
-                st.progress(result["score"],
-                            text=f"{label}: {result['score']:.2%}")
-        st.caption(f"모델: {analysis['model']}")
-        st.caption(f"분석 영상: {analysis['slice_count']}장")
-        st.caption(f"분석 시간: {analysis['inference_time']:.2f}초")
-
-        # AI 분석 결과 Firestore 저장
-        if st.button("AI 분석 결과 저장", key="save_ai_classification",
-                     icon=":material/save:", width="stretch", disabled=saved.get("saved", False)):
-            try:
-                ai_result_info ={ "analysis_type" : "AI Classification",
-                                 "model_name":analysis["model"],
-                                 "weights_id": "best_resnet50.pth",
-                                 "study_id": case.get("study_id", case_id),
-                                 "patient_id": case["patient_id"],
-                                 "study_uid": analysis["study_uid"],
-                                 "series_uid": analysis["series_uid"],
-                                 "slice_info": f"Series {series_index + 1} (전체 {analysis['slice_count']}장)",
-                                 "preprocess_config": {"channel_order": ["Bony","Subdural","Brain"],
-                                                       "brain":[40, 80],
-                                                       "subdural":[75, 215],
-                                                       "bony": [600, 2800], "image_size": 512},
-                                 "inference_config": {"threshold": analysis["threshold"],
-                                                      "activation":"sigmoid", "aggregation": "max"},
-                                 "quant_metrics": {"results": analysis["results"], "series_index": series_index,
-                                                   "slice_count": analysis["slice_count"], "inference_time": analysis["inference_time"]},
-                                 "actor": user["email"], "executed_at": saved["executed_at"] }
-                record_ai_analysis_result(case_id, ai_result_info, user=user)
-                saved["saved"] = True
-                st.session_state.ai_analysis = saved
-                st.rerun()
-            except Exception as e:
-                st.error(f"AI 분석 결과 저장 실패: {e}")
-        if saved.get("saved", False):
-            st.success("AI 분석 결과가 저장되었습니다.")
-
 # 검토 담당자 전용 화면
 def show_review(user):
     if user["role"] != "검토 담당자":
         st.error("검토 권한이 없습니다.")
         return
-    st.subheader("의료영상 조회 및 검토")
 
     # 이전 실행에서 전달된 Drop 이벤트 처리
     pending_drop = st.session_state.pop("pending_drop", None)
@@ -493,8 +318,7 @@ def show_review(user):
                 st.warning(f"선택된 검사의 접근 권한이 변경되어 화면을 초기화했습니다: {e}")
 
     # 상단 : 영상 조회 도구
-    st.subheader("영상 조회")
-    toolbar1, toolbar2 = st.columns([3, 1])
+    toolbar1, toolbar2 = st.columns([6, 1])
     with toolbar1:
         if st.session_state.selected_case:
             c = st.session_state.selected_case
@@ -508,16 +332,15 @@ def show_review(user):
         else:
             st.caption("워크리스트에서 검사를 선택하거나 영상을 열어 비교하세요.")
     with toolbar2:
-        if st.button("전체 영상 닫기"):
-            reset_review_state()
-            st.rerun()
+        with st.container(horizontal=True, horizontal_alignment="right"):
+            st.button("전체 영상 닫기", key="close_all_viewer", on_click=reset_review_state,)
 
     # 공통 영상 조작 도구
     active = st.session_state.active_viewer
     zoom_key = f"{active}_zoom"
     has_image = st.session_state[f"{active}_image"] is not None
 
-    tool1, tool2, tool3, tool4, tool5, tool6 = st.columns(6)
+    tool1, tool2, tool3, tool4, tool5 = st.columns(5)
     with tool1:
         if st.button(
             "확대",
@@ -562,10 +385,6 @@ def show_review(user):
             st.rerun()
 
     with tool5:
-        st.link_button("ROI", "#roi-analysis", icon=":material/crop_free:", 
-                     width="stretch",disabled=st.session_state.current_image is None,)
-
-    with tool6:
         if st.button(
             "초기화",
             icon=":material/restart_alt:",
@@ -582,7 +401,6 @@ def show_review(user):
     # 활성 뷰어 windowing 설정
     if st.session_state.viewer_mode == "window" and is_dicom:
         show_windowing(active)
-    st.divider()
 
     # 현재 영상 디코딩 결과 초기화
     current_decoded = None
@@ -592,10 +410,23 @@ def show_review(user):
     st.markdown(
         f"""
         <style>
-        .st-key-current_viewer,.st-key-previous_viewer{{
+        .st-key-current_viewer, .st-key-previous_viewer {{
             border: 1px solid #808080;
             border-radius: 8px;
             padding :8px;
+        }}
+        [data-stale="true"] {{
+            opacity: hidden !important;
+        }}
+        .st-key-current_viewer [data-testid="stVerticalBlock"],
+        .st-key-previous_viewer [data-testid="stVerticalBlock"] {{
+            gap: 0.25rem;
+        }}
+        .block-container {{
+            padding-top: 4rem;
+            padding-bottom: 1rem;
+            padding-left: 2rem;
+            padding-right: 2rem;
         }}
         .st-key-{active}_viewer{{
             border: 2px solid #4A90E2;
@@ -610,12 +441,11 @@ def show_review(user):
 
     # 왼쪽 : 영상 조회 화면
     with viewer:
-        st.subheader("영상 뷰어")
         current, previous = st.columns(2)
 
         # 현재 영상 뷰어
         with current:
-            with st.container(key="current_viewer"):
+            with st.container(key="current_viewer", height = PANEL_HEIGHT):
                 st.button(
                     "현재 영상",
                     key="select_current_viewer",
@@ -629,6 +459,9 @@ def show_review(user):
                     current_drop = show_drop_target("current")
                 else:
                     try:
+                        # 영상 표시 위치 확보
+                        image_slot = st.empty()
+                        # 슬라이스 선택
                         st.session_state.current_image = select_ct_slice(
                             st.session_state.current_image,
                             "current",
@@ -644,17 +477,13 @@ def show_review(user):
 
                         # 현재 영상 확대 및 축소 및 이동
                         scale = st.session_state.current_zoom
-                        st.caption(f"확대 배율: {scale:.2f}x")
-
-                        show_interactive_viewer(
-                            image=image,
-                            scale=scale,
-                            pan_enabled=(
-                                st.session_state.viewer_mode == "pan"
-                                and st.session_state.active_viewer == "current"
-                            ),
-                        )
-
+                        # 슬라이스 선택 UI 위에 영상 표시
+                        with image_slot.container():
+                            show_interactive_viewer(image=image, scale=scale,
+                                                    height=IMAGE_HEIGHT,pan_enabled=(
+                                                        st.session_state.viewer_mode == "pan"
+                                                        and st.session_state.active_viewer
+                                                    ), )
                         show_metadata(metadata)
                     except Exception as e:
                         st.session_state.current_image = None
@@ -664,21 +493,12 @@ def show_review(user):
                         current_decoded = None
                         st.error(f"영상 표시 오류: {e}")
 
-                    if st.button("현재 영상 닫기"):
-                        st.session_state.current_image = None
-                        st.session_state.current_zoom = 1.0
-                        st.session_state.selected_case = None
-                        st.session_state.replay_state = None
-                        st.session_state.roi_image_key = None
-
-                        set_windowing("current", None, None)
-                        if st.session_state.active_viewer == "current":
-                            st.session_state.viewer_mode = "none"
-                        st.rerun()
+                    st.button("현재 영상 닫기", key="close_current_viewer",
+                                on_click=close_viewer, args=("current",), width="stretch",)
 
         # 과거 영상 뷰어
         with previous:
-            with st.container(key="previous_viewer"):
+            with st.container(key="previous_viewer", height = PANEL_HEIGHT):
                 st.button(
                     "과거 영상",
                     key="select_previous_viewer",
@@ -693,6 +513,9 @@ def show_review(user):
                     previous_drop = show_drop_target("previous")
                 else:
                     try:
+                        # 영상 표시 위치 확보
+                        image_slot = st.empty()
+                        # 슬라이스 선택
                         st.session_state.previous_image = select_ct_slice(
                             st.session_state.previous_image,
                             "previous",
@@ -707,34 +530,26 @@ def show_review(user):
 
                         # 과거 영상 확대 및 축소
                         scale = st.session_state.previous_zoom
-                        st.caption(f"확대 배율: {scale:.2f}x")
-                        show_interactive_viewer(
-                            image=image,
-                            scale=scale,
-                            pan_enabled=(
-                                st.session_state.viewer_mode == "pan"
-                                and st.session_state.active_viewer == "previous"
-                            ),
-                        )
+                        with image_slot.container():
+                            show_interactive_viewer(
+                                image=image,
+                                scale=scale,
+                                pan_enabled=(
+                                    st.session_state.viewer_mode == "pan"
+                                    and st.session_state.active_viewer == "previous"
+                                ),
+                            )
                         show_metadata(metadata)
                     except Exception as e:
                         st.session_state.previous_image = None
                         st.session_state.previous_zoom = 1.0
                         st.error(f"영상 표시 오류: {e}")
-                    if st.button("과거 영상 닫기"):
-                        st.session_state.previous_image = None
-                        st.session_state.previous_zoom = 1.0
-                        set_windowing("previous", None, None)
-
-                        if st.session_state.active_viewer == "previous":
-                            st.session_state.viewer_mode = "none"
-                        st.rerun()
+                    st.button("과거 영상 닫기", key="close_previous_viewer",
+                               on_click=close_viewer, args=("previous", ), width="stretch", )
 
     # 오른쪽 : 환자 및 검사 워크리스트 (Firestore 연동)
-    with worklist:
+    with worklist.container(height=PANEL_HEIGHT, border=False):
         st.subheader("나의 검토 워크리스트")
-        st.caption("배정된 환자 및 검사 목록")
-
         try:
             all_cases = get_cases(
                 keyword="",
@@ -809,10 +624,8 @@ def show_review(user):
                 with st.container(border=True):
                     st.markdown(f"**환자 {pid}**")
                     st.write(f"검사 {sid} | {case['exam_type']}")
-                    st.caption(f"상태: {case['status']}")
-                    st.caption(f"등록일: {reg_date}")
-                    st.caption(f"검토 담당자: {assigned_rev}")
-                    st.caption(f"저장된 처리 결과: {len(proc_list)}건")
+                    st.caption(f"상태: {case['status']} | 등록일: {reg_date}")
+                    st.caption(f"검토 담당자: {assigned_rev} | 처리 결과: {len(proc_list)}건")
 
                     # CT 시리즈 및 슬라이스 썸네일
                     series_list = case.get("series") or []
@@ -993,8 +806,6 @@ def show_review(user):
                                     except Exception as e:
                                         st.error(f"AI 분석 결과 읽기 실패: {e}")
 
-        st.divider()
-
     # 왼쪽 하단 : 영상처리 및 ROI 분석
 
     # 현재 및 과거 뷰어의 Drop 이벤트 확인
@@ -1014,695 +825,60 @@ def show_review(user):
             }
             st.rerun()
 
-    with viewer:
-        show_ai_analysis(user)
-        st.divider()
-        st.subheader("영상처리 및 ROI 분석")
+    # 하단 분석 및 검토 메뉴
+    st.divider()
 
-        if st.session_state.current_image is None:
-            st.info("워크리스트에서 현재 영상을 불러오면 영상처리 및 ROI 분석을 사용할 수 있습니다.")
-        else:
-            try:
-                cur_raw = st.session_state.current_image["raw"]
-                cur_filename = st.session_state.current_image["filename"]
-                # 현재 영상의 디코딩 결과 재사용
-                if current_decoded is None:
-                    raise ValueError("현재 영상 디코딩 결과가 없습니다.")
+    # 영상처리 및 ROI 기본 활성화
+    if "review_menu" not in st.session_state:
+        st.session_state.review_menu = "analysis"
+    menu = st.session_state.review_menu
+    m1, m2, m3, m4 = st.columns(4)
+    
+    m1.button( "영상처리 및 ROI", icon=":material/tune:", key="review_menu_analysis",
+              width="stretch", type="primary" if menu == "analysis" else "secondary",
+              on_click=select_review_menu, args=("analysis",), )
 
-                image, channels, metadata = current_decoded
+    m2.button( "AI 분석", icon=":material/psychology:", key="review_menu_ai",
+                width="stretch", type="primary" if menu == "ai" else "secondary",
+                on_click=select_review_menu, args=("ai",), )
 
-                cur_bgr = to_bgr(image, channels)
-                dicom_uid = extract_dicom_uid(metadata, cur_raw, cur_filename)
-                slice_no = extract_slice_number(metadata)
-            except Exception as e:
-                cur_bgr = None
-                dicom_uid = "N/A"
-                slice_no = "N/A"
-                st.error(f"현재 영상 읽기 오류: {e}")
+    m3.button( "검토 및 판독", icon=":material/assignment:", key="review_menu_report",
+                width="stretch", type="primary" if menu == "report" else "secondary",
+                on_click=select_review_menu, args=("report",), )
 
-            if cur_bgr is not None:
-                h, w = cur_bgr.shape[:2]
+    m4.button( "분석 이력", icon=":material/history:", key="review_menu_history",
+                width="stretch", type="primary" if menu == "history" else "secondary",
+                on_click=select_review_menu, args=("history",), )
 
-                # 분석 대상 영상 변경 확인
-                roi_image_key = (st.session_state.current_image["case_id"],
-                                 st.session_state.current_image.get("selected_path"),)
-                if st.session_state.get("roi_image_key") != roi_image_key:
-                    st.session_state.roi_image_key = roi_image_key
-                    st.session_state.replay_state = None
-                    st.session_state.replay_nonce = (st.session_state.get("replay_nonce", 0) + 1)
-                replay = st.session_state.replay_state
-                nonce = st.session_state.get("replay_nonce", 0)
+    # 현재 영상 UID 확인
+    dicom_uid = None
+    if current_decoded is not None and st.session_state.current_image is not None:
+        current_image = st.session_state.current_image
+        _, _, metadata = current_decoded
 
-                algo_options = ["CLAHE", "Gaussian", "Canny"]
-                default_algo_idx = (
-                    algo_options.index(replay["algo"])
-                    if replay and replay.get("algo") in algo_options
-                    else 0
-                )
-                algo = st.selectbox(
-                    "영상처리 알고리즘",
-                    algo_options,
-                    index=default_algo_idx,
-                    key=f"algo_sel_{nonce}",
-                )
-                params = {}
-                r_params = replay.get("params", {}) if replay and replay.get("algo") == algo else {}
-
-                if algo == "CLAHE":
-                    p1, p2 = st.columns(2)
-                    params["clip_limit"] = p1.slider(
-                        "Clip Limit",
-                        0.5,
-                        8.0,
-                        float(r_params.get("clip_limit", 2.0)),
-                        0.1,
-                        key=f"clahe_clip_{nonce}",
-                    )
-                    params["tile_grid"] = p2.slider(
-                        "Tile Grid Size",
-                        2,
-                        16,
-                        int(r_params.get("tile_grid", 8)),
-                        2,
-                        key=f"clahe_grid_{nonce}",
-                    )
-
-                elif algo == "Gaussian":
-                    p1, p2 = st.columns(2)
-                    params["ksize"] = p1.slider(
-                        "커널 크기(홀수)",
-                        1,
-                        21,
-                        int(r_params.get("ksize", 5)),
-                        2,
-                        key=f"gauss_ksize_{nonce}",
-                    )
-                    params["sigma"] = p2.slider(
-                        "Sigma",
-                        0.1,
-                        10.0,
-                        float(r_params.get("sigma", 1.0)),
-                        0.1,
-                        key=f"gauss_sigma_{nonce}",
-                    )
-
-                elif algo == "Canny":
-                    p1, p2 = st.columns(2)
-                    params["th1"] = p1.slider(
-                        "임계값 1 (Low)",
-                        0,
-                        255,
-                        int(r_params.get("th1", 50)),
-                        5,
-                        key=f"canny_th1_{nonce}",
-                    )
-                    params["th2"] = p2.slider(
-                        "임계값 2 (High)",
-                        0,
-                        255,
-                        int(r_params.get("th2", 150)),
-                        5,
-                        key=f"canny_th2_{nonce}",
-                    )
-
-                proc_error = None
-                try:
-                    processed_bgr = apply_image_algorithm(cur_bgr, algo, params)
-                except ValueError as e:
-                    proc_error = str(e)
-                    processed_bgr = None
-                    st.error(f"파라미터 오류: {proc_error}")
-
-                img_col1, img_col2 = st.columns(2)
-                with img_col1:
-                    st.caption("원본 현재 영상")
-                    st.image(cur_bgr, channels="BGR")
-                with img_col2:
-                    st.caption(f"처리 결과 ({algo})")
-                    if processed_bgr is not None:
-                        st.image(processed_bgr, channels="BGR")
-                    else:
-                        st.warning("유효한 파라미터를 설정하면 처리 결과가 표시됩니다.")
-
-                st.markdown('<div id="roi-analysis"></div>', unsafe_allow_html=True)
-                st.markdown("**ROI(관심 영역) 설정 및 히스토그램**")
-                roi_target_options = ["처리 결과", "원본 현재 영상"]
-                default_roi_target_idx = (
-                    roi_target_options.index(replay["roi_target"])
-                    if replay and replay.get("roi_target") in roi_target_options
-                    else 0
-                )
-                roi_target = st.radio(
-                    "ROI 분석 기준 영상",
-                    roi_target_options,
-                    index=default_roi_target_idx,
-                    horizontal=True,
-                    key=f"roi_target_{nonce}",
-                )
-                roi_base_bgr = (
-                    processed_bgr
-                    if (roi_target == "처리 결과" and processed_bgr is not None)
-                    else cur_bgr
-                )
-
-                r_roi = replay.get("roi", {}) if replay else {}
-                def_rx = min(max(0, int(r_roi.get("x", w // 4))), w - 1)
-                def_ry = min(max(0, int(r_roi.get("y", h // 4))), h - 1)
-                def_rw = min(max(1, int(r_roi.get("width", max(1, w // 2)))), w - def_rx)
-                def_rh = min(max(1, int(r_roi.get("height", max(1, h // 2)))), h - def_ry)
-
-                roi_c1, roi_c2, roi_c3, roi_c4 = st.columns(4)
-                rx = int(
-                    roi_c1.number_input(
-                        "ROI X", min_value=0, max_value=w - 1, value=def_rx, key=f"roi_x_{nonce}"
-                    )
-                )
-                ry = int(
-                    roi_c2.number_input(
-                        "ROI Y", min_value=0, max_value=h - 1, value=def_ry, key=f"roi_y_{nonce}"
-                    )
-                )
-                rw = int(
-                    roi_c3.number_input(
-                        "ROI 너비",
-                        min_value=1,
-                        max_value=w - rx,
-                        value=min(def_rw, w - rx),
-                        key=f"roi_w_{nonce}",
-                    )
-                )
-                rh = int(
-                    roi_c4.number_input(
-                        "ROI 높이",
-                        min_value=1,
-                        max_value=h - ry,
-                        value=min(def_rh, h - ry),
-                        key=f"roi_h_{nonce}",
-                    )
-                )
-
-                roi_vis = roi_base_bgr.copy()
-                cv2.rectangle(roi_vis, (rx, ry), (rx + rw - 1, ry + rh - 1), (0, 255, 255), 2)
-                roi_gray = cv2.cvtColor(extract_roi(roi_base_bgr, rx, ry, rw, rh), cv2.COLOR_BGR2GRAY)
-
-                roi_stats = calculate_roi_status(roi_gray)
-
-                m1, m2, m3, m4, m5 = st.columns(5)
-                m1.metric("평균 밝기", f"{roi_stats['mean']:.1f}")
-                m2.metric("분산", f"{roi_stats['var']:.1f}")
-                m3.metric("표준 편차", f"{roi_stats['std']:.1f}")
-                m4.metric("최솟값", f"{roi_stats['min']}")
-                m5.metric("최댓값", f"{roi_stats['max']}")
-
-# #11 Canny 경계 픽셀 정량 분석 (ROI 내부 경계 픽셀 수 및 비율)
-                if algo == "Canny" and processed_bgr is not None:
-                    canny_roi_gray = cv2.cvtColor(
-                        processed_bgr[ry : ry + rh, rx : rx + rw], cv2.COLOR_BGR2GRAY
-                    )
-                    total_roi_pixels = int(canny_roi_gray.size)
-                    edge_pixel_count = int(np.count_nonzero(canny_roi_gray > 0))
-                    edge_pixel_ratio = (
-                        round((edge_pixel_count / total_roi_pixels) * 100.0, 2)
-                        if total_roi_pixels > 0
-                        else 0.0
-                    )
-                    roi_stats["roi_total_pixels"] = total_roi_pixels
-                    roi_stats["edge_pixel_count"] = edge_pixel_count
-                    roi_stats["edge_pixel_ratio"] = edge_pixel_ratio
-
-                    e1, e2, e3 = st.columns(3)
-                    e1.metric("ROI 전체 픽셀 수", f"{total_roi_pixels:,}")
-                    e2.metric("검출 경계 픽셀 수", f"{edge_pixel_count:,}")
-                    e3.metric("경계 픽셀 비율", f"{edge_pixel_ratio:.2f}%")
-                    st.caption("※ 검출된 경계 픽셀 수가 많다는 이유만으로 검출 성능이 우수하다고 판단할 수 없습니다.")
-
-                roi_view_col, hist_col = st.columns([1, 1.4])
-                with roi_view_col:
-                    st.caption(f"ROI 영역 표시 ({rw}x{rh})")
-                    st.image(roi_vis, channels="BGR")
-                with hist_col:
-                    st.caption("ROI 픽셀 밝기 히스토그램 (0~255, 32구간)")
-                    counts, _ = np.histogram(roi_gray, bins=32, range=(0, 256))
-                    st.bar_chart(counts)
-                # 원본 HU 기반 ROI 정량 분석
-                hu_stats = None
-                roi_area = None
-                roi_total_pixels = rw * rh
-                roi_valid_pixels = roi_total_pixels
-                if metadata is not None:
-                    st.divider()
-                    st.markdown("**원본 HU 기반 ROI 정량 분석**")
-                    dicom = decode_dicom(cur_raw)
-
-                    hu_result = analyze_hu_roi( dicom["hu"], dicom["valid_mask"],
-                                               rx, ry, rw, rh)
-                    hu_stats = hu_result["stats"]
-                    roi_total_pixels = hu_result["total_pixels"]
-                    roi_valid_pixels = hu_result["valid_pixels"]
-
-                    if hu_stats is not None:
-                        h1, h2, h3 ,h4 ,h5 = st.columns(5)
-                        h1.metric("평균 HU", hu_stats["mean"])
-                        h2.metric("HU 분산", hu_stats["var"])
-                        h3.metric("HU 표준편차", hu_stats["std"])
-                        h4.metric("최소 HU", hu_stats["min"])
-                        h5.metric("최대 HU", hu_stats["max"])
-
-                        # Hu 히스토그램
-                        counts, bins = np.histogram(hu_result["values"], bins = 32)
-                        st.caption("원본 HU 히스토그램")
-                        st.bar_chart({"HU": bins[:-1],
-                                      "픽셀 수": counts}, x="HU", y="픽셀 수")
-                    else:
-                        st.warning("ROI 내부에 유효한 HU 픽셀이 없습니다.")
-
-                    # ROI 면적 계산
-                    roi_area = calculate_roi_area(roi_total_pixels,
-                                                  metadata.get("pixel_spacing"))
-                    a1, a2, a3 = st.columns(3)
-                    a1.metric("전체 픽셀 수", roi_total_pixels)
-                    a2.metric("유효 픽셀 수", roi_valid_pixels)
-
-                    if roi_area is not None:
-                        a3.metric("ROI 면적", f"{roi_area:.2f} mm²")
-                    else:
-                        a3.metric("ROI 면적", "측정 불가")
-                    st.caption("원본 HU 통계는 WW/WL 설정의 영향을 받지 않습니다.")
-
-                # 영상처리 전후 ROI 밝기 비교
-                st.divider()
-                st.markdown("**영상처리 전후 ROI 밝기 비교 (0~255)**")
-                original_gray = cv2.cvtColor( extract_roi(cur_bgr, rx, ry, rw, rh),
-                                             cv2.COLOR_BGR2GRAY)
-                original_stats = calculate_roi_status(original_gray)
-                processed_stats = None
-                if processed_bgr is not None:
-                    processed_gray = cv2.cvtColor(extract_roi(processed_bgr, rx, ry, rw, rh),
-                                             cv2.COLOR_BGR2GRAY)
-                    processed_stats = calculate_roi_status(processed_gray)
-                    comparison =[]
-                    for key, label in [ ("mean", "평균"), ("var", "분산"), ("std", "표준편차"),
-                                       ("min", "최솟값"), ("max", "최댓값"),]:
-                        comparison.append({"항목": label, "처리 전": original_stats[key],
-                                           "처리 후": processed_stats[key], 
-                                           "변화량": round(processed_stats[key]-original_stats[key],2),})
-                    st.table(comparison)
-                    # 처리 전후 히스토그램 비교
-                    original_counts, bins = np.histogram(original_gray, bins=32, range=(0, 256))
-                    processed_counts, _ = np.histogram(processed_gray, bins=32, range=(0,256))
-                    
-                    st.caption("처리 전후 밝기 히스토그램 비교")
-
-                    st.bar_chart({"밝기": bins[:-1], "처리 전": original_counts,
-                                  "처리 후": processed_counts,}, x="밝기", y=["처리 전", "처리 후"], stack=False)
-                else:
-                    st.info("유효한 영상처리 결과가 필요합니다.")
-
-                # #15 & #17 영상처리 결과 저장 및 처리 이력 기록
-                if st.session_state.selected_case is not None:
-                    sel_case = st.session_state.selected_case
-                    target_study_id = sel_case.get("study_id", sel_case["case_id"])
-                    if st.button(
-                        "처리 결과 저장 (검사 폴더 & DB 기록)",
-                        disabled=processed_bgr is None,
-                    ):
-                        saved_file_path: Path | None = None
-                        try:
-                            saved_path = save_processed_image(target_study_id, algo, processed_bgr)
-                            saved_file_path = resolve_storage_path(saved_path)
-                            saved_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            run_id = f"RUN-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
-
-                            # 영상처리에 사용한 windowing 설정
-                            windowing = {
-                                "ww": st.session_state.get("current_ww") if metadata is not None else None,
-                                "wl": st.session_state.get("current_wl") if metadata is not None else None,
-                            }
-
-                            # ROI 정량 분석 결과
-                            roi_analysis = {
-                                "hu_stats": hu_stats,
-                                "original_stats": original_stats,
-                                "processed_stats": processed_stats,
-                                "total_pixels": roi_total_pixels,
-                                "valid_pixels": roi_valid_pixels,
-                                "area_mm2": roi_area,
-                                "pixel_spacing": metadata.get("pixel_spacing") if metadata else None, 
-                            }
-                            result_info = {
-                                "run_id": run_id,
-                                "study_id": target_study_id,
-                                "dicom_uid": dicom_uid,
-                                "slice_number": slice_no,
-                                "source_path": st.session_state.current_image.get("selected_path", ""),
-                                "algo": algo,
-                                "params": params,
-                                "windowing": windowing,
-                                "path": saved_path,
-                                "saved_by": user["email"],
-                                "saved_at": saved_at,
-                            }
-                            history_entry = {
-                                "run_id": run_id,
-                                "study_id": target_study_id,
-                                "dicom_uid": dicom_uid,
-                                "series_uid": metadata.get("series_uid") if metadata else None,
-                                "sop_instance_uid": metadata.get("image_uid") if metadata else None,
-                                "slice_number": slice_no,
-                                "source_path": st.session_state.current_image.get("selected_path", ""),
-                                "algo": algo,
-                                "params": params,
-                                "windowing": windowing,
-                                "roi_target": roi_target,
-                                "roi": {"x": rx, "y": ry, "width": rw, "height": rh},
-                                "roi_stats": roi_stats,
-                                "roi_analysis": roi_analysis,
-                                "output_path": saved_path,
-                                "actor": user["email"],
-                                "executed_at": saved_at,
-                            }
-                            updated_list, updated_history = record_processing_result_and_history(
-                                sel_case["case_id"],
-                                result_info,
-                                history_entry,
-                                user=user,
-                            )
-                            st.session_state.selected_case["processed_images"] = updated_list
-                            st.session_state.selected_case["processing_history"] = updated_history
-                            st.success(
-                                f"처리 결과 및 이력(`{run_id}`)이 저장되었습니다: `{saved_path}`"
-                            )
-                            st.rerun()
-                        except Exception as e:
-                            if saved_file_path is not None:
-                                cleanup_created_paths([saved_file_path])
-                            st.error(f"처리 결과 저장 오류: {e}")
-
-                # #17 영상처리 및 변경 이력 조회 / 재현
-                if st.session_state.selected_case is not None:
-                    st.divider()
-                    st.markdown("**영상처리 및 AI 분석 이력**")
-                    sel_cid = st.session_state.selected_case["case_id"]
-                    try:
-                        history_items = get_processing_history(sel_cid, user=user)
-                    except Exception as e:
-                        st.error(f"이력 조회 오류: {e}")
-                        history_items = []
-
-                    hist_filter = st.radio(
-                        "이력 유형 필터",
-                        ["전체", "OpenCV 영상처리", "AI 분석"],
-                        horizontal=True,
-                        key=f"hist_filter_{sel_cid}",
-                    )
-                    if hist_filter == "OpenCV 영상처리":
-                        filtered_history = [
-                            h for h in history_items if h.get("history_type", "OpenCV") != "AI"
-                        ]
-                    elif hist_filter == "AI 분석":
-                        filtered_history = [
-                            h for h in history_items if h.get("history_type") == "AI"
-                        ]
-                    else:
-                        filtered_history = history_items
-
-                    if not filtered_history:
-                        st.caption("조건에 맞는 이력이 없습니다.")
-                    else:
-                        for h_idx, h_item in enumerate(filtered_history):
-                            r_id = h_item.get("run_id", f"RUN-{h_idx}")
-                            is_ai = h_item.get("history_type") == "AI"
-                            h_actor = h_item.get("actor", "-")
-                            h_time = h_item.get("executed_at", "-")
-
-                            with st.container(border=True):
-                                if is_ai:
-                                    st.caption("AI 분석")
-                                    st.markdown(f"**{h_item.get('model_name', '-')}**")
-                                    st.caption(f"실행자: {h_actor} | {h_time}")
-                                    st.write(f"분석 대상: {h_item.get('slice_info', 'N/A')}")
-
-                                    with st.expander("분석 상세 정보"):
-                                        st.write(f"실행 ID: {r_id}")
-                                        st.write(f"분석 유형: {h_item.get('analysis_type', '-')}")
-                                        st.write(f"모델 버전: {h_item.get('model_version', '-')}")
-                                        st.write(f"가중치: {h_item.get('weights_id', '-')}")
-                                        st.write(f"Study UID: {h_item.get('study_uid', 'N/A')}")
-                                        st.write(f"Series UID: {h_item.get('series_uid', 'N/A')}")
-                                        st.write(f"SOP UID: {h_item.get('sop_instance_uid', 'N/A')}")
-                                        st.write("전처리 설정", h_item.get("preprocess_config", {}))
-                                        st.write("추론 설정", h_item.get("inference_config", {}))
-                                        st.write("정량 결과", h_item.get("quant_metrics", {}))
-
-                                    st.divider()
-
-                                    # AI 출혈 분류 분석 이력 조회
-                                    if h_item.get("analysis_type") == "AI Classification":
-                                        metrics = h_item.get("quant_metrics", {})
-                                        results = metrics.get("results", {})
-
-                                        if "any" in results:
-                                            st.metric("전체 뇌출혈 예측 점수", f"{results['any']['score']:.2%}")
-
-                                            if results["any"]["suspected"]:
-                                                st.warning("모델 분류 기준: 출혈 의심")
-                                            else:
-                                                st.info("모델 분류 기준: 출혈 의심 기준 미만")
-
-                                        for label, result in results.items():
-                                            if label != "any":
-                                                st.progress(result["score"], text=f"{label}: {result['score']:.2%}")
-
-                                        st.caption(f"분석 시간: {metrics.get('inference_time',0):.2f}초")
-                                        continue
-
-                                    ai_c1, ai_c2 = st.columns(2)
-                                    for btn_col, label, path_key in [
-                                        (ai_c1, "분할 마스크 보기", "mask_path"),
-                                        (ai_c2, "Overlay 보기", "overlay_path"),
-                                    ]:
-                                        raw_p = h_item.get(path_key, "")
-                                        target_f = None
-                                        if raw_p:
-                                            try:
-                                                target_f = resolve_storage_path(raw_p)
-                                            except Exception:
-                                                target_f = None
-                                        if (
-                                            target_f
-                                            and target_f.is_file()
-                                            and btn_col.button(
-                                                label, key=f"ai_{path_key}_{sel_cid}_{r_id}_{h_idx}"
-                                            )
-                                        ):
-                                            try:
-                                                image_data = load_image_file(raw_p)
-                                                st.session_state.current_image = {
-                                                    **image_data,
-                                                    "case_id": sel_cid,
-                                                    "patient_id": st.session_state.selected_case["patient_id"]
-                                                    }
-                                                st.session_state.replay_state = None
-                                                st.session_state.current_zoom = 1.0
-                                                set_windowing("current", None, None)
-                                                st.rerun()
-                                            except Exception as e:
-                                                st.error(f"AI 분석 결과 조회 실패: {e}")
-                                else:
-                                    h_algo = h_item.get("algo", "-")
-                                    h_params = h_item.get("params", {})
-                                    h_windowing = h_item.get("windowing") or {}
-                                    h_uid = h_item.get("dicom_uid", "N/A")
-                                    h_slice = h_item.get("slice_number", "N/A")
-                                    h_roi = h_item.get("roi", {})
-                                    h_stats = h_item.get("roi_stats") or {}
-                                    h_roi_analysis = h_item.get("roi_analysis") or {}
-                                    h_out = h_item.get("output_path", "")
-                                    st.caption("OpenCV 영상처리")
-                                    st.markdown(f"**{h_algo}**")
-                                    st.caption(f"실행자: {h_actor} | {h_time}")
-                                    st.write(f"분석 대상: Slice {h_slice}")
-
-                                    with st.expander("분석 상세 정보"):
-                                        st.write(f"실행 ID: {r_id}")
-                                        st.write(f"DICOM UID: {h_uid}")
-                                        st.write("처리 설정", h_params)
-                                        # windowing 설정 조회
-                                        if h_windowing.get("ww") is not None:
-                                            st.write(f"Window width: {h_windowing.get('ww')}")
-                                            st.write(f"Window Level: {h_windowing.get('wl')}")
-                                        else:
-                                            st.caption("별도 windowing 설정 없음")
-                                        st.write("ROI 영역", h_roi)
-                                        st.write("ROI 통계", h_stats)
-                                        # ROI 정량 분석 이력 조회
-                                        if h_roi_analysis:
-                                            st.write("원본 HU 통계", h_roi_analysis.get("hu_stats"))
-                                            st.write("처리 전 밝기 통계", h_roi_analysis.get("original_stats"))
-                                            st.write("처리 후 밝기 통계", h_roi_analysis.get("processed_stats"))
-                                            st.write("전체 픽셀 수", h_roi_analysis.get("total_pixels"))
-                                            st.write("유효 픽셀 수", h_roi_analysis.get("valid_pixels"))
-
-                                            area = h_roi_analysis.get("area_mm2")
-                                            if area is not None:
-                                                st.write(f"ROI 면적: {area:.2f} mm²")
-                                            else:
-                                                st.caption("ROI 면적 측정 불가")
-                                    st.divider()
-
-                                    stat_c1, stat_c2 = st.columns(2)
-                                    stat_c1.metric("평균", h_stats.get("mean", "-"))
-                                    stat_c2.metric("표준편차", h_stats.get("std", "-"))
-                                    b_col1, b_col2 = st.columns([1, 1])
-                                    out_file = None
-                                    if h_out:
-                                        try:
-                                            out_file = resolve_storage_path(h_out)
-                                        except Exception:
-                                            out_file = None
-                                    if (
-                                        out_file
-                                        and out_file.is_file()
-                                        and b_col1.button(
-                                            "처리 결과 보기", key=f"hist_view_{sel_cid}_{r_id}_{h_idx}"
-                                        )
-                                    ):
-                                        try:
-                                            image_data = load_image_file(h_out)
-                                            st.session_state.current_image = {
-                                                **image_data,
-                                                "case_id": sel_cid,
-                                                "patient_id": st.session_state.selected_case["patient_id"]
-                                            }
-                                            st.session_state.replay_state = None
-                                            st.session_state.current_zoom = 1.0
-                                            set_windowing("current", None, None)
-                                            st.rerun()
-                                        except Exception as e:
-                                            st.error(f"영상처리 결과 조회 실패: {e}")
-                                    
-                                    if b_col2.button(
-                                        "설정 재현", key=f"hist_replay_{sel_cid}_{r_id}_{h_idx}"
-                                    ):
-                                        current_image = st.session_state.current_image
-                                        # 기존 분석 대상 영상인지 확인
-                                        if current_image is None or dicom_uid != h_uid:
-                                            st.warning("기존 분석 대상 영상을 먼저 불러와주세요.")
-                                        else:
-                                            # 기존 Windowing 설정 복원
-                                            set_windowing("current", h_windowing.get("ww"),h_windowing.get("wl"))
-                                        
-                                            st.session_state.replay_state = {
-                                                "algo": h_algo,
-                                                "params": h_params,
-                                                "roi_target": h_item.get("roi_target", "처리 결과"),
-                                                "roi": h_roi,
-                                            }
-                                            st.session_state.replay_nonce = (
-                                                st.session_state.get("replay_nonce", 0) + 1
-                                            )
-                                            st.rerun()
-    # 오른쪽 하단 : 검토 및 판독 관리
-    with worklist:
-        st.subheader("검토 및 판독 관리")
-        if st.session_state.selected_case is None:
-            st.info("워크리스트의 영상 썸네일을 현재 영상 뷰어에 끌어다 놓으면 검토 및 판독 기록을 관리할 수 있습니다. ")
-        else:
-            sel = st.session_state.selected_case
-            cid = sel["case_id"]
-            pid = sel.get("patient_id", "PAT-UNKNOWN")
-            sid = sel.get("study_id", cid)
-            cur_status = sel.get("status", "접수")
-            assigned_rev = sel.get("assigned_reviewer") or "미배정"
-
-            st.write(
-                f"대상: **환자 {pid} · 검사 {sid}** | 현재 상태: **`{cur_status}`** | "
-                f"배정 검토자: **`{assigned_rev}`**"
-            )
-
-            # 1) 검토 담당자 배정
-            with st.container(border=True):
-                st.markdown("**1. 검토 담당자 배정**")
-                rev_input = st.text_input(
-                    "검토 담당자 지정",
-                    value="" if assigned_rev == "미배정" else assigned_rev,
-                    placeholder="예: reviewer@test.com",
-                    key=f"rev_assign_{cid}",
-                )
-                if st.button("검토 담당자 저장", key=f"btn_assign_{cid}"):
-                    try:
-                        saved_rev = assign_case_reviewer(cid, rev_input, user)
-
-                        # 다른 검토 담당자에게 인계한 경우
-                        if saved_rev != user["email"]:
-                            reset_review_state()
-                        else:
-                            st.session_state.selected_case["assigned_reviewer"] = saved_rev
-                        st.rerun()
-                    except Exception as e:
-                        st.error(str(e))
-
-         # 2) 상태 변경 및 검토 메모 작성
-            with st.container(border=True):
-                st.markdown("**2. 상태 변경 및 판독 메모**")
-                status_options = get_allowed_next_statuses(cur_status)
-                default_idx = status_options.index(cur_status) if cur_status in status_options else 0
-                next_status = st.selectbox(
-                    "변경할 상태 (허용 전이만 표시)",
-                    status_options,
-                    index=default_idx,
-                    key=f"status_sel_{cid}",
-                )
-                memo_input = st.text_area(
-                    "검토 메모 / 요약 소견",
-                    placeholder="영상 소견, 이상 유무, 영상처리/ROI 관찰 요약을 입력하세요. (상태만 변경 시 비워둘 수 있음)",
-                    key=f"memo_area_{cid}",
-                )
-
-                if st.button("검토 상태 및 메모 저장", key=f"btn_save_rev_{cid}"):
-                    try:
-                        clean_memo = (memo_input or "").strip()
-                        update_case_review(cid, next_status, clean_memo, user)
-                        st.session_state.selected_case = get_case_by_id(cid, user=user)
-                        st.success("검토 상태 및 판독 기록이 Firestore Transaction으로 저장되었습니다.")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(str(e))
-
-            # 3) 검토 기록 조회 및 요약 리포트
-            try:
-                reviews = get_case_reviews(cid, user=user)
-            except Exception as e:
-                st.error(f"검토 기록 조회 오류: {e}")
-                reviews = []
-
-            st.markdown("**3. 검토 기록 및 요약 리포트**")
-            memo_entries = [r for r in reviews if (r.get("memo") or "").strip()]
-            latest_memo = (
-                f"{memo_entries[0]['memo']} (작성자: {memo_entries[0].get('author', '-')})"
-                if memo_entries
-                else "등록된 판독 메모가 없습니다."
-            )
-            report_text = (
-                f"[검토 요약 리포트]\n"
-                f"- 환자 ID: {pid} / 검사 ID: {sid} ({sel.get('exam_type', '-')})\n"
-                f"- 진행 상태: {st.session_state.selected_case.get('status', cur_status)}\n"
-                f"- 현재 배정 검토자: {st.session_state.selected_case.get('assigned_reviewer') or '미배정'}\n"
-                f"- 최종 상태 변경자: {st.session_state.selected_case.get('reviewer') or '-'}\n"
-                f"- 최근 소견/메모: {latest_memo}"
-            )
-            with st.expander("판독 요약 리포트 보기", expanded=False):
-                st.code(report_text, language="text")
-
-            if not reviews:
-                st.caption("아직 저장된 검토 이력이 없습니다.")
+        dicom_uid = extract_dicom_uid( metadata, 
+                                      current_image["raw"], current_image["filename"],)
+        # 분석 대상 영상 변경 확인
+        roi_image_key = ( current_image["case_id"],
+                         current_image.get("selected_path"), )
+        if st.session_state.get("roi_image_key") != roi_image_key:
+            st.session_state.roi_image_key = roi_image_key
+            st.session_state.replay_state = None
+            st.session_state.replay_nonce = (st.session_state.get("replay_nonce", 0) +1)
+    # 선택된 메뉴만 표시
+    menu_content = st.empty()
+    menu_content.empty()
+    with menu_content.container():
+        if menu == "analysis":
+            show_image_analysis(user, current_decoded)
+        elif menu == "ai":
+            show_ai_analysis(user)
+        elif menu == "report":
+            show_review_report(user, reset_review_state)
+        elif menu == "history":
+            if dicom_uid is not None:
+                show_processing_history(user, dicom_uid, load_image_file, set_windowing,)
             else:
-                for r in reviews:
-                    prev_s = r.get("previous_status")
-                    cur_s = r.get("status_at_time", "-")
-                    status_badge = f"{prev_s} → {cur_s}" if (prev_s and prev_s != cur_s) else cur_s
-                    memo_txt = (r.get("memo") or "").strip() or "(메모 없이 상태만 변경)"
-                    st.markdown(
-                        f"- `[{r.get('created_at', '-')}]` **{r.get('author', '-')}** "
-                        f"(`{status_badge}`): {memo_txt}"
-                    )
+                st.info("현재 영상을 불러오면 분석 이력을 조회할 수 있습니다.")
+        else:
+            st.caption("사용할 분석 및 검토 기능을 선택하세요.")

@@ -2,7 +2,7 @@ import base64
 import cv2
 import streamlit as st
 
-def show_interactive_viewer(image, scale, pan_enabled):
+def show_interactive_viewer(image, scale, pan_enabled, height=320):
     # 영상 PNG 인코딩
     success, encoded = cv2.imencode(".png", image)
     if not success:
@@ -108,4 +108,4 @@ def show_interactive_viewer(image, scale, pan_enabled):
     </html>
     """
 
-    st.iframe(html, height=360)
+    st.iframe(html, height=height)
