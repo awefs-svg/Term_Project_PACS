@@ -38,9 +38,7 @@ def _clear_user_session():
 
 _init_session_state()
 
-# ==========================================
-# 0. 로그인 화면 (Firebase Authentication)
-# ==========================================
+# 로그인 화면 (Firebase Authentication)
 if st.session_state.user is None:
     st.title("PACS 로그인")
     st.caption("교육용 의료영상 관리 및 영상처리 시스템 (모의 케이스 전용)")
@@ -59,9 +57,7 @@ if st.session_state.user is None:
                 st.error(str(e))
     st.stop()
 
-# ==========================================
 # 로그인 이후 메인 PACS 화면
-# ==========================================
 user = st.session_state.user
 
 header_col1, header_col2 = st.columns([4, 1])
@@ -69,15 +65,20 @@ with header_col1:
     st.title("PACS")
     st.caption("교육용 의료영상 관리 및 영상처리 시스템")
 with header_col2:
-    st.write(f"👤 **{user['email']}**")
-    st.caption(f"역할: `{user['role']}`")
-    if st.button("로그아웃"):
-        _clear_user_session()
-        st.rerun()
+    st.markdown(f"""
+        <div style = "text-align: right;">
+            👤 <b>{user['email']}</b>
+        </div>""",  unsafe_allow_html=True,)
+    st.markdown(f"""
+        <div style = "text-align: right; font-size: 0.85rem; color: gray;">
+            역할: {user['role']}
+        </div>""",  unsafe_allow_html=True,)
+    with st.container(horizontal=True, horizontal_alignment="right"):    
+        if st.button("로그아웃"):
+            _clear_user_session()
+            st.rerun()
 
-# ==========================================
 # 사용자 역할별 화면 실행
-# ==========================================
 if check_permission(user, ["등록 담당자"]):
     show_registration(user)
 elif check_permission(user, ["검토 담당자"]):

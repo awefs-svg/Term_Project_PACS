@@ -81,7 +81,6 @@ def resolve_storage_path(stored_path: str | None) -> Path:
 
     return direct
 
-
 def cleanup_created_paths(created_files: list[Path], created_dirs: list[Path] | None = None) -> None:
     """이번 작업에서 새로 생성한 파일과 비어 있는 신규 폴더만 안전하게 정리"""
     for file_path in reversed(created_files):
@@ -99,7 +98,6 @@ def cleanup_created_paths(created_files: list[Path], created_dirs: list[Path] | 
                     dir_path.rmdir()
             except OSError:
                 pass
-
 
 def save_ai_result_files(
     study_id: str,
@@ -175,15 +173,11 @@ def decode_image(raw, filename, ww=None, wl=None):
 
     return image, "BGR", None
 
-
 # DICOM 메타데이터 출력
 def show_metadata(metadata):
     if metadata is None:
         return
-    st.markdown("**DICOM 영상 정보**")
-    st.caption(f"검사 유형:{metadata['modality']}")
-    st.caption(f"영상 크기:{metadata['rows']} x {metadata['columns']}")
-    st.caption(f"영상 번호:{metadata['instance_number']}")
-    st.caption(f"Window Center / Width:{metadata['window_center']} / {metadata['window_width']}")
-    st.caption(f"Pixel Spacing (mm):{metadata['pixel_spacing']}")
-    st.caption(f"Slice Thickness (mm):{metadata['slice_thickness']}")
+    st.caption(f"**DICOM 영상 정보** \n"
+               f"{metadata['modality']} | {metadata['rows']} x {metadata['columns']} | Slice {metadata['instance_number']}  \n"
+               f"WC: {metadata['window_center']} | WW: {metadata['window_width']}  \n"
+               f"Spacing(mm): {metadata['pixel_spacing']} | 두께(mm): {metadata['slice_thickness']}")

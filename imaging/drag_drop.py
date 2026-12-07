@@ -81,7 +81,7 @@ drop_component=st.components.v2.component(
     .drop-zone{
         border:2px dashed #808080;
         border-radius: 6px;
-        min-height: 350px;
+        min-height: 520px;
         display: flex;
         align-items: center;
         justify-content: center;
