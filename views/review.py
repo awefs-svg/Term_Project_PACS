@@ -6,6 +6,11 @@ import cv2
 import numpy as np
 import streamlit as st
 
+from imaging.roi_analysis import(
+    extract_roi, calculate_roi_status,
+    analyze_hu_roi, calculate_roi_area,
+)
+
 from ai_classifier import analyze_hemorrhage
 
 from imaging.interactive_viewer import show_interactive_viewer
@@ -30,6 +35,7 @@ from views.common import (
     _safe_slug,
     cleanup_created_paths,
     decode_image,
+    decode_dicom,
     get_study_storage_dir,
     resolve_storage_path,
     show_metadata,
@@ -254,6 +260,7 @@ def reset_review_state():
     st.session_state.previous_image = None
     st.session_state.selected_case = None
     st.session_state.replay_state = None
+    st.session_state.roi_image_key = None
 
     st.session_state.current_zoom = 1.0
     st.session_state.previous_zoom = 1.0
@@ -555,8 +562,8 @@ def show_review(user):
             st.rerun()
 
     with tool5:
-        st.button("ROI", icon=":material/crop_free:", 
-                     width="stretch",disabled=True,)
+        st.link_button("ROI", "#roi-analysis", icon=":material/crop_free:", 
+                     width="stretch",disabled=st.session_state.current_image is None,)
 
     with tool6:
         if st.button(
@@ -662,6 +669,7 @@ def show_review(user):
                         st.session_state.current_zoom = 1.0
                         st.session_state.selected_case = None
                         st.session_state.replay_state = None
+                        st.session_state.roi_image_key = None
 
                         set_windowing("current", None, None)
                         if st.session_state.active_viewer == "current":
@@ -1034,6 +1042,14 @@ def show_review(user):
 
             if cur_bgr is not None:
                 h, w = cur_bgr.shape[:2]
+
+                # 분석 대상 영상 변경 확인
+                roi_image_key = (st.session_state.current_image["case_id"],
+                                 st.session_state.current_image.get("selected_path"),)
+                if st.session_state.get("roi_image_key") != roi_image_key:
+                    st.session_state.roi_image_key = roi_image_key
+                    st.session_state.replay_state = None
+                    st.session_state.replay_nonce = (st.session_state.get("replay_nonce", 0) + 1)
                 replay = st.session_state.replay_state
                 nonce = st.session_state.get("replay_nonce", 0)
 
@@ -1128,6 +1144,7 @@ def show_review(user):
                     else:
                         st.warning("유효한 파라미터를 설정하면 처리 결과가 표시됩니다.")
 
+                st.markdown('<div id="roi-analysis"></div>', unsafe_allow_html=True)
                 st.markdown("**ROI(관심 영역) 설정 및 히스토그램**")
                 roi_target_options = ["처리 결과", "원본 현재 영상"]
                 default_roi_target_idx = (
@@ -1186,15 +1203,9 @@ def show_review(user):
 
                 roi_vis = roi_base_bgr.copy()
                 cv2.rectangle(roi_vis, (rx, ry), (rx + rw - 1, ry + rh - 1), (0, 255, 255), 2)
-                roi_gray = cv2.cvtColor(roi_base_bgr[ry : ry + rh, rx : rx + rw], cv2.COLOR_BGR2GRAY)
+                roi_gray = cv2.cvtColor(extract_roi(roi_base_bgr, rx, ry, rw, rh), cv2.COLOR_BGR2GRAY)
 
-                roi_stats = {
-                    "mean": round(float(np.mean(roi_gray)), 2),
-                    "var": round(float(np.var(roi_gray)), 2),
-                    "std": round(float(np.std(roi_gray)), 2),
-                    "min": int(np.min(roi_gray)),
-                    "max": int(np.max(roi_gray)),
-                }
+                roi_stats = calculate_roi_status(roi_gray)
 
                 m1, m2, m3, m4, m5 = st.columns(5)
                 m1.metric("평균 밝기", f"{roi_stats['mean']:.1f}")
@@ -1233,9 +1244,80 @@ def show_review(user):
                     st.caption("ROI 픽셀 밝기 히스토그램 (0~255, 32구간)")
                     counts, _ = np.histogram(roi_gray, bins=32, range=(0, 256))
                     st.bar_chart(counts)
-                st.caption(
-                    "현재 ROI 통계는 CT 원본 HU 값이 아닌 화면 표시·영상처리 결과의 8비트 픽셀 밝기(0~255)를 기준으로 합니다."
-                )
+                # 원본 HU 기반 ROI 정량 분석
+                hu_stats = None
+                roi_area = None
+                roi_total_pixels = rw * rh
+                roi_valid_pixels = roi_total_pixels
+                if metadata is not None:
+                    st.divider()
+                    st.markdown("**원본 HU 기반 ROI 정량 분석**")
+                    dicom = decode_dicom(cur_raw)
+
+                    hu_result = analyze_hu_roi( dicom["hu"], dicom["valid_mask"],
+                                               rx, ry, rw, rh)
+                    hu_stats = hu_result["stats"]
+                    roi_total_pixels = hu_result["total_pixels"]
+                    roi_valid_pixels = hu_result["valid_pixels"]
+
+                    if hu_stats is not None:
+                        h1, h2, h3 ,h4 ,h5 = st.columns(5)
+                        h1.metric("평균 HU", hu_stats["mean"])
+                        h2.metric("HU 분산", hu_stats["var"])
+                        h3.metric("HU 표준편차", hu_stats["std"])
+                        h4.metric("최소 HU", hu_stats["min"])
+                        h5.metric("최대 HU", hu_stats["max"])
+
+                        # Hu 히스토그램
+                        counts, bins = np.histogram(hu_result["values"], bins = 32)
+                        st.caption("원본 HU 히스토그램")
+                        st.bar_chart({"HU": bins[:-1],
+                                      "픽셀 수": counts}, x="HU", y="픽셀 수")
+                    else:
+                        st.warning("ROI 내부에 유효한 HU 픽셀이 없습니다.")
+
+                    # ROI 면적 계산
+                    roi_area = calculate_roi_area(roi_total_pixels,
+                                                  metadata.get("pixel_spacing"))
+                    a1, a2, a3 = st.columns(3)
+                    a1.metric("전체 픽셀 수", roi_total_pixels)
+                    a2.metric("유효 픽셀 수", roi_valid_pixels)
+
+                    if roi_area is not None:
+                        a3.metric("ROI 면적", f"{roi_area:.2f} mm²")
+                    else:
+                        a3.metric("ROI 면적", "측정 불가")
+                    st.caption("원본 HU 통계는 WW/WL 설정의 영향을 받지 않습니다.")
+
+                # 영상처리 전후 ROI 밝기 비교
+                st.divider()
+                st.markdown("**영상처리 전후 ROI 밝기 비교 (0~255)**")
+                original_gray = cv2.cvtColor( extract_roi(cur_bgr, rx, ry, rw, rh),
+                                             cv2.COLOR_BGR2GRAY)
+                original_stats = calculate_roi_status(original_gray)
+                processed_stats = None
+                if processed_bgr is not None:
+                    processed_gray = cv2.cvtColor(extract_roi(processed_bgr, rx, ry, rw, rh),
+                                             cv2.COLOR_BGR2GRAY)
+                    processed_stats = calculate_roi_status(processed_gray)
+                    comparison =[]
+                    for key, label in [ ("mean", "평균"), ("var", "분산"), ("std", "표준편차"),
+                                       ("min", "최솟값"), ("max", "최댓값"),]:
+                        comparison.append({"항목": label, "처리 전": original_stats[key],
+                                           "처리 후": processed_stats[key], 
+                                           "변화량": round(processed_stats[key]-original_stats[key],2),})
+                    st.table(comparison)
+                    # 처리 전후 히스토그램 비교
+                    original_counts, bins = np.histogram(original_gray, bins=32, range=(0, 256))
+                    processed_counts, _ = np.histogram(processed_gray, bins=32, range=(0,256))
+                    
+                    st.caption("처리 전후 밝기 히스토그램 비교")
+
+                    st.bar_chart({"밝기": bins[:-1], "처리 전": original_counts,
+                                  "처리 후": processed_counts,}, x="밝기", y=["처리 전", "처리 후"], stack=False)
+                else:
+                    st.info("유효한 영상처리 결과가 필요합니다.")
+
                 # #15 & #17 영상처리 결과 저장 및 처리 이력 기록
                 if st.session_state.selected_case is not None:
                     sel_case = st.session_state.selected_case
@@ -1257,6 +1339,16 @@ def show_review(user):
                                 "wl": st.session_state.get("current_wl") if metadata is not None else None,
                             }
 
+                            # ROI 정량 분석 결과
+                            roi_analysis = {
+                                "hu_stats": hu_stats,
+                                "original_stats": original_stats,
+                                "processed_stats": processed_stats,
+                                "total_pixels": roi_total_pixels,
+                                "valid_pixels": roi_valid_pixels,
+                                "area_mm2": roi_area,
+                                "pixel_spacing": metadata.get("pixel_spacing") if metadata else None, 
+                            }
                             result_info = {
                                 "run_id": run_id,
                                 "study_id": target_study_id,
@@ -1272,7 +1364,10 @@ def show_review(user):
                             }
                             history_entry = {
                                 "run_id": run_id,
+                                "study_id": target_study_id,
                                 "dicom_uid": dicom_uid,
+                                "series_uid": metadata.get("series_uid") if metadata else None,
+                                "sop_instance_uid": metadata.get("image_uid") if metadata else None,
                                 "slice_number": slice_no,
                                 "source_path": st.session_state.current_image.get("selected_path", ""),
                                 "algo": algo,
@@ -1281,6 +1376,7 @@ def show_review(user):
                                 "roi_target": roi_target,
                                 "roi": {"x": rx, "y": ry, "width": rw, "height": rh},
                                 "roi_stats": roi_stats,
+                                "roi_analysis": roi_analysis,
                                 "output_path": saved_path,
                                 "actor": user["email"],
                                 "executed_at": saved_at,
@@ -1419,7 +1515,8 @@ def show_review(user):
                                     h_uid = h_item.get("dicom_uid", "N/A")
                                     h_slice = h_item.get("slice_number", "N/A")
                                     h_roi = h_item.get("roi", {})
-                                    h_stats = h_item.get("roi_stats", {})
+                                    h_stats = h_item.get("roi_stats") or {}
+                                    h_roi_analysis = h_item.get("roi_analysis") or {}
                                     h_out = h_item.get("output_path", "")
                                     st.caption("OpenCV 영상처리")
                                     st.markdown(f"**{h_algo}**")
@@ -1438,7 +1535,19 @@ def show_review(user):
                                             st.caption("별도 windowing 설정 없음")
                                         st.write("ROI 영역", h_roi)
                                         st.write("ROI 통계", h_stats)
+                                        # ROI 정량 분석 이력 조회
+                                        if h_roi_analysis:
+                                            st.write("원본 HU 통계", h_roi_analysis.get("hu_stats"))
+                                            st.write("처리 전 밝기 통계", h_roi_analysis.get("original_stats"))
+                                            st.write("처리 후 밝기 통계", h_roi_analysis.get("processed_stats"))
+                                            st.write("전체 픽셀 수", h_roi_analysis.get("total_pixels"))
+                                            st.write("유효 픽셀 수", h_roi_analysis.get("valid_pixels"))
 
+                                            area = h_roi_analysis.get("area_mm2")
+                                            if area is not None:
+                                                st.write(f"ROI 면적: {area:.2f} mm²")
+                                            else:
+                                                st.caption("ROI 면적 측정 불가")
                                     st.divider()
 
                                     stat_c1, stat_c2 = st.columns(2)
