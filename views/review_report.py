@@ -1,13 +1,17 @@
 import streamlit as st
 
-from backend.firestore_db import(
+from backend.firestore_db import (
     assign_case_reviewer,
+    build_summary_report_text,
     get_allowed_next_statuses,
     get_case_by_id,
+    get_case_reports,
     get_case_reviews,
     get_processing_history,
+    save_case_report,
     update_case_review,
 )
+
 from views.common import resolve_storage_path
 
 # 영상처리 및 AI 분석 이력 조회 / 재현
@@ -284,12 +288,18 @@ def show_review_report(user, reset_review_state):
                 except Exception as e:
                     st.error(str(e))
 
-        # 3) 검토 기록 조회 및 요약 리포트
+       # 3) 검토 기록 조회 및 요약 리포트
         try:
             reviews = get_case_reviews(cid, user=user)
         except Exception as e:
             st.error(f"검토 기록 조회 오류: {e}")
             reviews = []
+
+        try:
+            saved_reports = get_case_reports(cid, user=user)
+        except Exception as e:
+            st.error(f"저장된 요약 리포트 조회 오류: {e}")
+            saved_reports = []
 
         st.markdown("**3. 검토 기록 및 요약 리포트**")
         memo_entries = [r for r in reviews if (r.get("memo") or "").strip()]
@@ -298,16 +308,53 @@ def show_review_report(user, reset_review_state):
             if memo_entries
             else "등록된 판독 메모가 없습니다."
         )
-        report_text = (
-            f"[검토 요약 리포트]\n"
-            f"- 환자 ID: {pid} / 검사 ID: {sid} ({sel.get('exam_type', '-')})\n"
-            f"- 진행 상태: {st.session_state.selected_case.get('status', cur_status)}\n"
-            f"- 현재 배정 검토자: {st.session_state.selected_case.get('assigned_reviewer') or '미배정'}\n"
-            f"- 최종 상태 변경자: {st.session_state.selected_case.get('reviewer') or '-'}\n"
-            f"- 최근 소견/메모: {latest_memo}"
+        report_text = build_summary_report_text(
+            st.session_state.selected_case,
+            latest_memo=latest_memo,
+            status=st.session_state.selected_case.get("status", cur_status),
+            reviewer=st.session_state.selected_case.get("reviewer"),
         )
-        with st.expander("판독 요약 리포트 보기", expanded=False):
+
+        with st.expander("판독 요약 리포트 보기 및 버전 관리", expanded=False):
+            st.caption("현재 검사 정보 기반 요약 리포트")
             st.code(report_text, language="text")
+
+            if st.button("현재 요약 리포트 저장", key=f"btn_save_report_{cid}"):
+                try:
+                    saved = save_case_report(cid, report_text, user, latest_memo=latest_memo)
+                    st.session_state.selected_case = get_case_by_id(cid, user=user)
+                    st.success(f"요약 리포트 v{saved['version']}이 Firestore에 저장되었습니다.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
+
+            st.divider()
+            st.caption(f"저장된 요약 리포트 이력 (총 {len(saved_reports)}건)")
+            if not saved_reports:
+                st.caption("아직 Firestore에 저장된 요약 리포트가 없습니다. 검토 저장 또는 위 버튼으로 저장할 수 있습니다.")
+            else:
+                ver_options = list(range(len(saved_reports)))
+                selected_idx = st.selectbox(
+                    "리포트 버전 선택",
+                    options=ver_options,
+                    format_func=lambda i: (
+                        f"v{saved_reports[i].get('version', '?')}"
+                        f"{' (최신)' if i == 0 else ''} | "
+                        f"{saved_reports[i].get('created_at', '-')} | "
+                        f"{saved_reports[i].get('status_at_time', '-')} | "
+                        f"{saved_reports[i].get('author', '-')}"
+                    ),
+                    key=f"report_ver_sel_{cid}",
+                )
+                chosen = saved_reports[selected_idx]
+                st.caption(
+                    f"리포트 ID: `{chosen.get('report_id', '-')}` | "
+                    f"저장 작성자: `{chosen.get('author', '-')}` | "
+                    f"저장 시각: `{chosen.get('created_at', '-')}` | "
+                    f"당시 상태: `{chosen.get('status_at_time', '-')}` | "
+                    f"당시 배정 검토자: `{chosen.get('assigned_reviewer', '-')}`"
+                )
+                st.code(chosen.get("report_text", ""), language="text")
 
         if not reviews:
             st.caption("아직 저장된 검토 이력이 없습니다.")
