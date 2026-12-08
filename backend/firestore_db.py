@@ -4,7 +4,6 @@ import uuid
 import firebase_admin
 from firebase_admin import credentials, firestore
 import streamlit as st
-from timm import data
 
 from backend.auth import require_permission, verify_reviewer_account
 
@@ -526,7 +525,7 @@ def update_case_review(case_id: str, new_status: str, memo: str, user: dict):
             "created_at": now_str,
         })
 
-        _review_tx(db.transaction())
+    _review_tx(db.transaction())
 
 
 def get_case_reviews(case_id: str, user: dict | None = None) -> list[dict]:
