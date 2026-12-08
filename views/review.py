@@ -482,7 +482,7 @@ def show_review(user):
                             show_interactive_viewer(image=image, scale=scale,
                                                     height=IMAGE_HEIGHT,pan_enabled=(
                                                         st.session_state.viewer_mode == "pan"
-                                                        and st.session_state.active_viewer
+                                                        and st.session_state.active_viewer == "current"
                                                     ), )
                         show_metadata(metadata)
                     except Exception as e:
@@ -534,6 +534,7 @@ def show_review(user):
                             show_interactive_viewer(
                                 image=image,
                                 scale=scale,
+                                height=IMAGE_HEIGHT,
                                 pan_enabled=(
                                     st.session_state.viewer_mode == "pan"
                                     and st.session_state.active_viewer == "previous"
@@ -607,12 +608,15 @@ def show_review(user):
             case_options = {case["case_id"]:case for case in cases}
             # 워크리스트에서 검사 선택
             selected_case_id = st.selectbox(
-                "검사 선택", options=list(case_options.keys()),
+                "검사 선택", options=list(case_options.keys()), index = None, placeholder="검사를 선택하세요.",
                 format_func=lambda cid:(f"{case_options[cid]['patient_id']} | {cid}"),
                 key="worklist_selected_case",
             )
             # 선택한 검사만 표시
-            selected_cases = [case_options[selected_case_id]]
+            selected_cases = []
+            if selected_case_id is not None:
+                selected_cases = [case_options[selected_case_id]]
+
             for idx, case in enumerate(selected_cases):
                 cid = case.get("case_id", f"CASE-{idx}")
                 pid = case.get("patient_id", "PAT-UNKNOWN")

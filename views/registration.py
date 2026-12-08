@@ -97,19 +97,25 @@ def show_registration(user):
     if user["role"] != "등록 담당자":
         st.error("등록 권한이 없습니다.")
         return
+    if "registration_version" not in st.session_state:
+        st.session_state.registration_version = 0
+    version = st.session_state.registration_version
+    if st.session_state.pop("registration_success", False):
+        st.success("환자 및 검사 영상 등록 완료")
     st.subheader("환자 및 검사 등록")
     register_col, preview_col = st.columns([1, 1])
 
     with register_col:
         st.subheader("신규 검사 등록")
-        new_patient_id = st.text_input("모의 환자 ID", placeholder="예: PAT-001")
-        new_study_id = st.text_input("검사 ID", placeholder="예: STUDY-2026-001")
-        new_exam_type = st.text_input("검사 구분", placeholder="예: Brain CT (모의)")
-        new_reg_date = st.date_input("등록일", value=date.today())
+        new_patient_id = st.text_input("모의 환자 ID", placeholder="예: PAT-001", key=f"reg_patient_{version}",)
+        new_study_id = st.text_input("검사 ID", placeholder="예: STUDY-2026-001" , key=f"reg_study_{version}",)
+        new_exam_type = st.text_input("검사 구분", placeholder="예: Brain CT (모의)", key=f"reg_exam_{version}",)
+        new_reg_date = st.date_input("등록일", value=date.today(), key=f"reg_date_{version}",)
         files = st.file_uploader(
             "영상 업로드",
             type=["png", "jpg", "jpeg", "dcm"],
             accept_multiple_files=True,
+            key=f"reg_files_{version}",
         )
 
         submitted = st.button(
@@ -226,7 +232,8 @@ def show_registration(user):
                                 cleanup_created_paths(created_files, created_dirs)
                             raise
 
-                        st.success("환자 및 검사 영상 등록 완료")
+                        st.session_state.registragtion_success = True
+                        st.session_state.registration_version += 1
                         st.rerun()
                 except Exception as e:
                     st.error(str(e))
