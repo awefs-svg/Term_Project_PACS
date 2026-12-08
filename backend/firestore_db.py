@@ -4,6 +4,7 @@ import uuid
 import firebase_admin
 from firebase_admin import credentials, firestore
 import streamlit as st
+from timm import data
 
 from backend.auth import require_permission, verify_reviewer_account
 
@@ -41,7 +42,32 @@ def _normalize_case_doc(doc_id: str, data: dict) -> dict:
     item.setdefault("assignment_history", [])
     item.setdefault("assigned_reviewer", None)
     item.setdefault("status", "접수")
+    item.setdefault("report_version", 0)
+    item.setdefault("latest_memo", "")
     return item
+
+def build_summary_report_text(
+    case_data: dict,
+    latest_memo: str = "",
+    status: str | None = None,
+    reviewer: str | None = None,
+) -> str:
+    """검사 정보와 최근 메모 기반 요약 리포트 문자열 생성"""
+    pid = case_data.get("patient_id", "PAT-UNKNOWN")
+    sid = case_data.get("study_id") or case_data.get("case_id", "-")
+    exam_type = case_data.get("exam_type", "-")
+    cur_status = status or case_data.get("status", "접수")
+    assigned = case_data.get("assigned_reviewer") or "미배정"
+    final_reviewer = reviewer or case_data.get("reviewer") or "-"
+    memo_text = (latest_memo or "").strip() or "등록된 판독 메모가 없습니다."
+    return (
+        f"[검토 요약 리포트]\n"
+        f"- 환자 ID: {pid} / 검사 ID: {sid} ({exam_type})\n"
+        f"- 진행 상태: {cur_status}\n"
+        f"- 현재 배정 검토자: {assigned}\n"
+        f"- 최종 상태 변경자: {final_reviewer}\n"
+        f"- 최근 소견/메모: {memo_text}"
+    )
 
 
 def get_db():
@@ -444,11 +470,30 @@ def update_case_review(case_id: str, new_status: str, memo: str, user: dict):
             raise ValueError("상태를 변경하거나 검토 메모를 입력하세요.")
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        transaction.update(doc_ref, {
+        next_report_version = int(data.get("report_version") or 0) + 1
+        effective_latest_memo = (
+            f"{clean_memo} (작성자: {actor_email})"
+            if clean_memo
+            else (data.get("latest_memo") or "등록된 판독 메모가 없습니다.")
+        )
+        report_text = build_summary_report_text(
+            data,
+            latest_memo=effective_latest_memo,
+            status=clean_status,
+            reviewer=actor_email,
+        )
+
+        case_update_payload = {
             "status": clean_status,
             "reviewer": actor_email,
+            "report_version": next_report_version,
+            "latest_report_at": now_str,
             "updated_at": now_str,
-        })
+        }
+        if clean_memo:
+            case_update_payload["latest_memo"] = effective_latest_memo
+
+        transaction.update(doc_ref, case_update_payload)
 
         # 메모 없이 상태만 변경해도 변경 이력을 새 문서로 누적 저장 (기존 기록 덮어쓰기 방지)
         review_ref = doc_ref.collection("reviews").document()
@@ -462,7 +507,26 @@ def update_case_review(case_id: str, new_status: str, memo: str, user: dict):
             "created_at": now_str,
         })
 
-    _review_tx(db.transaction())
+        # 검토 당시의 요약 리포트 스냅샷을 reports 서브컬렉션에 버전별로 보존
+        report_ref = doc_ref.collection("reports").document()
+        transaction.set(report_ref, {
+            "report_id": f"RPT-v{next_report_version}-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+            "version": next_report_version,
+            "case_id": case_id,
+            "patient_id": data.get("patient_id", "PAT-UNKNOWN"),
+            "study_id": data.get("study_id", case_id),
+            "exam_type": data.get("exam_type", "-"),
+            "status_at_time": clean_status,
+            "assigned_reviewer": data.get("assigned_reviewer") or "미배정",
+            "reviewer_at_time": actor_email,
+            "latest_memo": effective_latest_memo,
+            "report_text": report_text,
+            "author": actor_email,
+            "trigger": "review_update",
+            "created_at": now_str,
+        })
+
+        _review_tx(db.transaction())
 
 
 def get_case_reviews(case_id: str, user: dict | None = None) -> list[dict]:
@@ -474,3 +538,78 @@ def get_case_reviews(case_id: str, user: dict | None = None) -> list[dict]:
         .stream()
     )
     return [d.to_dict() for d in docs]
+
+def save_case_report(
+    case_id: str,
+    report_text: str,
+    user: dict,
+    latest_memo: str = "",
+) -> dict:
+    """현재 요약 리포트 스냅샷을 Firestore에 새 버전으로 저장"""
+    require_permission(
+        user,
+        ["검토 담당자"],
+        "요약 리포트 저장 권한이 없습니다. (검토 담당자 전용)",
+    )
+
+    clean_report = (report_text or "").strip()
+    if not clean_report:
+        raise ValueError("저장할 요약 리포트 내용이 비어 있습니다.")
+
+    actor_email = (user.get("email") or "").strip().lower()
+    db = get_db()
+    doc_ref = db.collection("cases").document(case_id)
+    saved_report: dict = {}
+
+    @firestore.transactional
+    def _save_report_tx(transaction):
+        snap = doc_ref.get(transaction=transaction)
+        if not snap.exists:
+            raise ValueError("존재하지 않는 케이스입니다.")
+
+        data = snap.to_dict() or {}
+        assigned = (data.get("assigned_reviewer") or "").strip().lower()
+        if not assigned or assigned != actor_email:
+            raise PermissionError("현재 배정된 검토 담당자만 요약 리포트를 저장할 수 있습니다.")
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        next_version = int(data.get("report_version") or 0) + 1
+        report_doc = {
+            "report_id": f"RPT-v{next_version}-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+            "version": next_version,
+            "case_id": case_id,
+            "patient_id": data.get("patient_id", "PAT-UNKNOWN"),
+            "study_id": data.get("study_id", case_id),
+            "exam_type": data.get("exam_type", "-"),
+            "status_at_time": data.get("status") or "접수",
+            "assigned_reviewer": data.get("assigned_reviewer") or "미배정",
+            "reviewer_at_time": data.get("reviewer") or actor_email,
+            "latest_memo": (latest_memo or "").strip() or data.get("latest_memo") or "등록된 판독 메모가 없습니다.",
+            "report_text": clean_report,
+            "author": actor_email,
+            "trigger": "manual_save",
+            "created_at": now_str,
+        }
+
+        report_ref = doc_ref.collection("reports").document()
+        transaction.set(report_ref, report_doc)
+        transaction.update(doc_ref, {
+            "report_version": next_version,
+            "latest_report_at": now_str,
+            "updated_at": now_str,
+        })
+        saved_report.update(report_doc)
+
+    _save_report_tx(db.transaction())
+    return saved_report
+
+
+def get_case_reports(case_id: str, user: dict | None = None) -> list[dict]:
+    """특정 케이스의 저장된 요약 리포트 버전 목록 조회 (최신 버전순, 접근 권한 검증 포함)"""
+    doc_ref, _ = verify_case_access(case_id, user=user, require_assigned_reviewer=False)
+    reports = [d.to_dict() for d in doc_ref.collection("reports").stream()]
+    reports.sort(
+        key=lambda item: (int(item.get("version") or 0), str(item.get("created_at") or "")),
+        reverse=True,
+    )
+    return reports
