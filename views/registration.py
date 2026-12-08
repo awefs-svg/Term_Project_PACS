@@ -295,15 +295,22 @@ def show_registration(user):
     st.dataframe(rows, hide_index=True, width="stretch")
 
     # 검토 담당자 배정
-    st.markdown("**검토 담당자 배정**")
+    if st.session_state.pop("assignment_reset", False):
+        st.session_state["reg_selected_case"] = None
+        for key in list(st.session_state.keys()):
+            if key.startswith("reg_assign_"):
+                del st.session_state[key]
+
+    if st.session_state.pop("assignment_success", False):
+        st.markdown("**검토 담당자 배정**")
     case_map = {case["case_id"]: case for case in cases}
 
     a_col1, a_col2 = st.columns(2)
 
     with a_col1:
-        selected_case_id = st.selectbox("검사 선택", list(case_map.keys()))
-
-    selected_case = case_map[selected_case_id]
+        selected_case_id = st.selectbox( "검사 선택", list(case_map.keys()), index=None,
+                                        placeholder="검사를 선택하세요.", key="reg_selected_case",)
+    selected_case = case_map.get(selected_case_id, {})
 
     with a_col2:
         reviewer_input = st.text_input(
@@ -311,8 +318,9 @@ def show_registration(user):
             value=selected_case.get("assigned_reviewer") or "",
             placeholder="예: reviewer@test.com",
             key=f"reg_assign_{selected_case_id}",
+            disabled=selected_case_id is None,
         )
-        if st.button("검토 담당자 배정"):
+        if st.button("검토 담당자 배정", disabled=selected_case_id is None,):
             try:
                 clean_reviewer = (reviewer_input or "").strip()
                 saved_rev = assign_case_reviewer(
@@ -320,7 +328,8 @@ def show_registration(user):
                     clean_reviewer,
                     user,
                 )
-                st.success(f"검토 담당자 배정 완료: {saved_rev}")
+                st.session_state.assignment_reset = True
+                st.session_state.assignment_success = True
                 st.rerun()
             except Exception as e:
                 st.error(str(e))
